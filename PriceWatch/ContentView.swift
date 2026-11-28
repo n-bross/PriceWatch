@@ -10,11 +10,15 @@ import Supabase
 
 struct ContentView: View {
     @State private var session: Session?
+    /// Lives here (not in SettingsView) because signOut() clears the local
+    /// session before contacting the server, so SettingsView is already gone
+    /// when a server-side failure is reported.
+    @State private var signOutError: String?
 
     var body: some View {
         Group {
             if let session {
-                MainTabView(session: session)
+                MainTabView(session: session, signOutError: $signOutError)
             } else {
                 AuthView()
             }
@@ -24,11 +28,23 @@ struct ContentView: View {
                 session = state.session
             }
         }
+        .alert(
+            "Abmeldung unvollständig",
+            isPresented: Binding(
+                get: { signOutError != nil },
+                set: { if !$0 { signOutError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(signOutError ?? "")
+        }
     }
 }
 
 struct MainTabView: View {
     let session: Session
+    @Binding var signOutError: String?
 
     var body: some View {
         TabView {
@@ -38,7 +54,7 @@ struct MainTabView: View {
             OffersView()
                 .tabItem { Label("Angebote", systemImage: "percent") }
 
-            SettingsView(session: session)
+            SettingsView(session: session, signOutError: $signOutError)
                 .tabItem { Label("Einstellungen", systemImage: "gearshape") }
         }
     }
@@ -46,7 +62,11 @@ struct MainTabView: View {
 
 struct SettingsView: View {
     let session: Session
+    @Binding var signOutError: String?
     @State private var isSigningOut = false
+    @State private var isConfirmingGuestSignOut = false
+
+    private var isGuest: Bool { session.user.isAnonymous }
 
     private var accountLabel: String {
         session.user.email ?? "Gast (anonym)"
@@ -55,14 +75,14 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Konto") {
+                Section {
                     LabeledContent("Angemeldet als", value: accountLabel)
 
                     Button(role: .destructive) {
-                        isSigningOut = true
-                        Task {
-                            try? await supabase.auth.signOut()
-                            isSigningOut = false
+                        if isGuest {
+                            isConfirmingGuestSignOut = true
+                        } else {
+                            signOut()
                         }
                     } label: {
                         if isSigningOut {
@@ -70,6 +90,13 @@ struct SettingsView: View {
                         } else {
                             Text("Abmelden")
                         }
+                    }
+                    .disabled(isSigningOut)
+                } header: {
+                    Text("Konto")
+                } footer: {
+                    if isGuest {
+                        Text("Gast-Konten haben keine Anmeldedaten. Nach dem Abmelden sind deine Listen nicht mehr erreichbar.")
                     }
                 }
 
@@ -80,6 +107,30 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Einstellungen")
+            .confirmationDialog(
+                "Als Gast abmelden?",
+                isPresented: $isConfirmingGuestSignOut,
+                titleVisibility: .visible
+            ) {
+                Button("Abmelden und Listen verlieren", role: .destructive) { signOut() }
+                Button("Abbrechen", role: .cancel) {}
+            } message: {
+                Text("Dein Gast-Konto lässt sich nicht wiederherstellen. Bei einer erneuten Gast-Anmeldung entsteht ein neues Konto ohne Zugriff auf deine bisherigen Listen.")
+            }
+        }
+    }
+
+    private func signOut() {
+        isSigningOut = true
+        Task {
+            do {
+                try await supabase.auth.signOut()
+            } catch {
+                // The local session is already cleared at this point; only the
+                // server-side revocation failed.
+                signOutError = "Du wurdest auf diesem Gerät abgemeldet, aber der Server konnte nicht erreicht werden. Die Sitzung läuft dort ggf. noch bis zu ihrem Ablauf weiter. (\(error.localizedDescription))"
+            }
+            isSigningOut = false
         }
     }
 

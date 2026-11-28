@@ -34,12 +34,27 @@ struct OfferMatch: Codable, Hashable {
 }
 
 /// "2026-07-13" -> "13.07.", empty string if unparseable.
+///
+/// Both formatters use the Gregorian calendar and UTC so the date-only SQL
+/// value keeps its day and month regardless of the device's calendar
+/// (e.g. Hebrew or Islamic) and time zone.
 func germanDateString(sqlDate: String) -> String {
-    let parser = DateFormatter()
-    parser.dateFormat = "yyyy-MM-dd"
-    parser.locale = Locale(identifier: "en_US_POSIX")
-    guard let date = parser.date(from: sqlDate) else { return "" }
-    let output = DateFormatter()
-    output.dateFormat = "dd.MM."
-    return output.string(from: date)
+    guard let date = sqlDateFormatter(format: "yyyy-MM-dd").date(from: sqlDate) else { return "" }
+    return sqlDateFormatter(format: "dd.MM.").string(from: date)
+}
+
+/// Today's date as an SQL date string ("2026-07-13") in the device's time zone.
+func sqlDateToday(now: Date = Date(), timeZone: TimeZone = .current) -> String {
+    let formatter = sqlDateFormatter(format: "yyyy-MM-dd")
+    formatter.timeZone = timeZone
+    return formatter.string(from: now)
+}
+
+private func sqlDateFormatter(format: String) -> DateFormatter {
+    let formatter = DateFormatter()
+    formatter.dateFormat = format
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.timeZone = TimeZone(identifier: "UTC")
+    return formatter
 }

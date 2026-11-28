@@ -31,6 +31,8 @@ struct ItemRowView: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(item.name) abhaken")
+            .accessibilityValue(item.isChecked ? "Erledigt" : "Offen")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
@@ -51,7 +53,7 @@ struct ItemRowView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.green, in: Capsule())
+                    .background(Color.offerBadge, in: Capsule())
                 }
             }
 
@@ -69,6 +71,7 @@ struct ItemRowView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(item.name) bearbeiten")
         }
         .padding(.vertical, 2)
     }

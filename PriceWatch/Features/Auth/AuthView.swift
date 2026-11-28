@@ -91,6 +91,8 @@ struct AuthView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.footnote)
+                    // Resetting doesn't cancel a pending verification.
+                    .disabled(viewModel.isLoading)
                 }
 
                 if viewModel.isLoading {

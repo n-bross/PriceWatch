@@ -47,6 +47,9 @@ final class AuthViewModel: ObservableObject {
     }
 
     func reset() {
+        // A pending verifyOTP can't be cancelled; resetting now would let a
+        // late result sign in (or show an error) for the abandoned email.
+        guard !isLoading else { return }
         stage = .enterEmail
         errorMessage = nil
     }

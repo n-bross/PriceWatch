@@ -33,3 +33,8 @@ worker/.env*
 
 # Supabase local dev
 supabase/.temp/
+
+# Root env files (the Supabase CLI reads .env from the repo root)
+.env
+.env.*
+!.env.example

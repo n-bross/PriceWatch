@@ -25,10 +25,14 @@ struct ListsView: View {
                                 ListRowView(list: list)
                             }
                             .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    Task { await viewModel.deleteList(list) }
-                                } label: {
-                                    Label("Löschen", systemImage: "trash")
+                                // Only owners may delete; members would be
+                                // silently filtered out by row-level security.
+                                if viewModel.isOwner(of: list) {
+                                    Button(role: .destructive) {
+                                        Task { await viewModel.deleteList(list) }
+                                    } label: {
+                                        Label("Löschen", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -50,10 +54,10 @@ struct ListsView: View {
                     .accessibilityLabel("Neue Liste")
                 }
             }
-            .task { await viewModel.start() }
+            .task { await viewModel.run() }
             .sheet(isPresented: $isAddingList) {
                 NewListSheet { name, color, icon in
-                    await viewModel.createList(name: name, color: color, icon: icon)
+                    try await viewModel.createList(name: name, color: color, icon: icon)
                 }
                 .presentationDetents([.medium])
             }
@@ -93,34 +97,47 @@ struct ListRowView: View {
 }
 
 struct NewListSheet: View {
-    let onCreate: (String, String, String) async -> Void
+    let onCreate: (String, String, String) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var color = ListStyleOptions.colorSlugs[0]
     @State private var icon = ListStyleOptions.icons[0]
+    @State private var isCreating = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     TextField("Name der Liste", text: $name)
+                } footer: {
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 Section("Farbe") {
                     HStack(spacing: 12) {
                         ForEach(ListStyleOptions.colorSlugs, id: \.self) { slug in
-                            Circle()
-                                .fill(Color(listSlug: slug).gradient)
-                                .frame(width: 32, height: 32)
-                                .overlay {
-                                    if slug == color {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.bold())
-                                            .foregroundStyle(.white)
+                            Button {
+                                color = slug
+                            } label: {
+                                Circle()
+                                    .fill(Color(listSlug: slug).gradient)
+                                    .frame(width: 32, height: 32)
+                                    .overlay {
+                                        if slug == color {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption.bold())
+                                                .foregroundStyle(.white)
+                                        }
                                     }
-                                }
-                                .onTapGesture { color = slug }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(ListStyleOptions.colorName(for: slug))
+                            .accessibilityAddTraits(slug == color ? .isSelected : [])
                         }
                     }
                 }
@@ -128,14 +145,20 @@ struct NewListSheet: View {
                 Section("Symbol") {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 8), spacing: 12) {
                         ForEach(ListStyleOptions.icons, id: \.self) { symbol in
-                            Image(systemName: symbol)
-                                .font(.system(size: 18))
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    symbol == icon ? Color(listSlug: color).opacity(0.25) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .onTapGesture { icon = symbol }
+                            Button {
+                                icon = symbol
+                            } label: {
+                                Image(systemName: symbol)
+                                    .font(.system(size: 18))
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        symbol == icon ? Color(listSlug: color).opacity(0.25) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(ListStyleOptions.iconName(for: symbol))
+                            .accessibilityAddTraits(symbol == icon ? .isSelected : [])
                         }
                     }
                 }
@@ -149,14 +172,22 @@ struct NewListSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Erstellen") {
                         let trimmed = name.trimmingCharacters(in: .whitespaces)
-                        guard !trimmed.isEmpty else { return }
+                        guard !trimmed.isEmpty, !isCreating else { return }
+                        // Set synchronously so a second tap can't start a duplicate insert.
+                        isCreating = true
+                        errorMessage = nil
                         Task {
-                            await onCreate(trimmed, color, icon)
-                            dismiss()
+                            defer { isCreating = false }
+                            do {
+                                try await onCreate(trimmed, color, icon)
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
                         }
                     }
                     .fontWeight(.semibold)
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || isCreating)
                 }
             }
         }

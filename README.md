@@ -47,7 +47,8 @@ PriceWatch/
 └── supabase/migrations/
     ├── 0001_init.sql                # Basis-Schema (shopping_lists, list_items) & RLS
     ├── 0002_fix_rls_and_item_price.sql
-    └── 0003_offers.sql              # Angebots-Tabelle, Indizes & Demo-Datensätze
+    ├── 0003_offers.sql              # Angebots-Tabelle, Indizes & Demo-Datensätze
+    └── 0004_harden_rls_and_offer_matching.sql  # RLS-Härtung & Angebots-Matching
 ```
 
 ---
@@ -62,7 +63,7 @@ Spiele die SQL-Migrationen der Reihe nach über die Supabase CLI oder den SQL-Ed
 supabase db push
 ```
 
-*(Alternativ `supabase/migrations/0001_init.sql` bis `0003_offers.sql` im Supabase SQL-Editor ausführen.)*
+*(Alternativ `supabase/migrations/0001_init.sql` bis `0004_harden_rls_and_offer_matching.sql` im Supabase SQL-Editor ausführen.)*
 
 ### 2. Xcode-Konfiguration anlegen
 

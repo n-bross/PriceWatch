@@ -24,6 +24,7 @@ Oder manuell im **SQL Editor** des Supabase-Dashboards in dieser Reihenfolge:
 1. `supabase/migrations/0001_init.sql`
 2. `supabase/migrations/0002_fix_rls_and_item_price.sql`
 3. `supabase/migrations/0003_offers.sql`
+4. `supabase/migrations/0004_harden_rls_and_offer_matching.sql`
 
 Stelle anschließend unter **Authentication → Providers → Email** sicher, dass der E-Mail-OTP-Login aktiviert ist.
 

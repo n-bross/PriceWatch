@@ -10,11 +10,10 @@ enum SupabaseConfig {
     static var url: URL {
         guard
             let raw = Bundle.main.object(forInfoDictionaryKey: "SUPABASE_URL") as? String,
-            let url = URL(string: raw),
-            !raw.isEmpty
+            let url = validatedSupabaseURL(raw)
         else {
             fatalError("""
-                Missing SUPABASE_URL. Copy Config/Supabase.xcconfig.example to \
+                Missing or invalid SUPABASE_URL (must be an absolute https:// URL). Copy Config/Supabase.xcconfig.example to \
                 Config/Supabase.xcconfig, fill in your project's values, and make sure \
                 it's assigned as the build configuration file (Project > Info > Configurations) \
                 and its keys are exposed via Info.plist.
@@ -32,6 +31,17 @@ enum SupabaseConfig {
         }
         return key
     }
+}
+
+/// Accepts only absolute HTTPS URLs with a host. `URL(string:)` alone also
+/// accepts relative values such as "your-project-ref.supabase.co".
+func validatedSupabaseURL(_ raw: String) -> URL? {
+    guard
+        let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        url.scheme?.lowercased() == "https",
+        let host = url.host, !host.isEmpty
+    else { return nil }
+    return url
 }
 
 /// Our tables use snake_case columns (owner_id, created_at, …) while the Swift

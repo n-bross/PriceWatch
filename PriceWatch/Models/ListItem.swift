@@ -14,7 +14,8 @@ struct ListItem: Identifiable, Codable, Hashable {
     var priceCents: Int?
     var isChecked: Bool
     var position: Int
-    var createdBy: UUID
+    /// nil once the creator's account has been deleted.
+    var createdBy: UUID?
     var createdAt: Date
     var updatedAt: Date
     var checkedAt: Date?

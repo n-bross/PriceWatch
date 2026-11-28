@@ -14,6 +14,11 @@ final class OffersViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var isLoading = false
 
+    /// Incremented per load; only the newest load may publish results and
+    /// clear `isLoading`, so overlapping loads (initial + pull-to-refresh)
+    /// can't overwrite each other.
+    private var loadGeneration = 0
+
     var retailers: [String] {
         Array(Set(offers.map(\.retailer))).sorted()
     }
@@ -23,26 +28,29 @@ final class OffersViewModel: ObservableObject {
     }
 
     func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        // Only offers that are active today: started already and not yet expired.
+        let today = sqlDateToday()
         do {
-            offers = try await supabase
+            let fetched: [Offer] = try await supabase
                 .from("offers")
                 .select("id, retailer, name, price_cents, regular_price_cents, unit, valid_from, valid_until")
-                .gte("valid_until", value: sqlDateToday())
+                .lte("valid_from", value: today)
+                .gte("valid_until", value: today)
                 .order("retailer")
                 .execute()
                 .value
+            guard generation == loadGeneration else { return }
+            offers = fetched
         } catch {
-            errorMessage = error.localizedDescription
+            guard generation == loadGeneration else { return }
+            if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
         }
-    }
-
-    private func sqlDateToday() -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: Date())
+        isLoading = false
     }
 }
 
@@ -52,24 +60,29 @@ struct OffersView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if viewModel.offers.isEmpty && !viewModel.isLoading {
-                    ContentUnavailableView(
-                        "Keine Angebote",
-                        systemImage: "percent",
-                        description: Text("Aktuell sind keine Angebote verfügbar.")
-                    )
-                } else {
-                    List {
-                        ForEach(filteredRetailers, id: \.self) { retailer in
-                            Section(retailer) {
-                                ForEach(filteredOffers(for: retailer)) { offer in
-                                    OfferRowView(offer: offer)
-                                }
-                            }
+            // The list stays mounted (also when empty) so pull-to-refresh
+            // keeps working; the empty state is only an overlay.
+            List {
+                ForEach(filteredRetailers, id: \.self) { retailer in
+                    Section(retailer) {
+                        ForEach(filteredOffers(for: retailer)) { offer in
+                            OfferRowView(offer: offer)
                         }
                     }
-                    .listStyle(.insetGrouped)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .overlay {
+                if viewModel.offers.isEmpty && !viewModel.isLoading {
+                    ContentUnavailableView {
+                        Label("Keine Angebote", systemImage: "percent")
+                    } description: {
+                        Text("Aktuell sind keine Angebote verfügbar.")
+                    } actions: {
+                        Button("Erneut laden") {
+                            Task { await viewModel.load() }
+                        }
+                    }
                 }
             }
             .navigationTitle("Angebote")
