@@ -2,77 +2,144 @@
 //  ItemRowView.swift
 //  PriceWatch
 //
+//  Shopping list item row featuring live GSA offer & price-drop badges.
+//
 
 import SwiftUI
 
 struct ItemRowView: View {
     let item: ListItem
     let accentColor: Color
-    var offer: OfferMatch?
+    var match: GSAShoppingItemMatch?
     let onToggle: () -> Void
     let onEdit: () -> Void
+    let onTapDeals: () -> Void
 
     private var detailText: String? {
-        var parts: [String] = []
         if let quantity = item.quantity {
-            parts.append("\(quantity.formatted())\(item.unit.map { " \($0)" } ?? "")")
-        } else if let unit = item.unit {
-            parts.append(unit)
+            return "\(quantity.formatted())\(item.unit.map { " \($0)" } ?? "")"
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        return item.unit
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             Button(action: onToggle) {
                 Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(item.isChecked ? accentColor : Color.secondary)
+                    .font(.system(size: 22))
+                    .foregroundStyle(item.isChecked ? accentColor : Color.secondary.opacity(0.65))
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(item.name) abhaken")
             .accessibilityValue(item.isChecked ? "Erledigt" : "Offen")
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .strikethrough(item.isChecked)
-                    .foregroundStyle(item.isChecked ? .secondary : .primary)
-                if let detailText {
-                    Text(detailText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let offer, !item.isChecked {
-                    HStack(spacing: 4) {
-                        Image(systemName: "percent")
-                            .font(.system(size: 9, weight: .bold))
-                        Text("\(euroString(cents: offer.priceCents)) bei \(offer.retailer)")
-                            .font(.caption2.weight(.semibold))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.name)
+                        .font(.body.weight(item.isChecked ? .regular : .medium))
+                        .strikethrough(item.isChecked)
+                        .foregroundStyle(item.isChecked ? .secondary : .primary)
+
+                    if let detailText {
+                        Text(detailText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.offerBadge, in: Capsule())
+                }
+
+                if let match, !item.isChecked, match.hasHighlightableDeal {
+                    Button(action: onTapDeals) {
+                        dealBadge(for: match)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 6)
 
             if let cents = item.priceCents {
-                Text(euroString(cents: cents))
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(item.isChecked ? .secondary : .primary)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(euroString(cents: cents))
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .foregroundStyle(item.isChecked ? .secondary : .primary)
+                        .strikethrough(shouldStrikeSavedPrice)
+                    if let match, !item.isChecked, match.isCheaperThanTarget,
+                       let better = match.headlinePriceCents {
+                        Text(euroString(cents: better))
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(Color.pwEmerald)
+                    }
+                }
             }
 
             Button(action: onEdit) {
-                Image(systemName: "pencil")
+                Image(systemName: "slider.horizontal.3")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .padding(6)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(item.name) bearbeiten")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
+    }
+
+    private var shouldStrikeSavedPrice: Bool {
+        guard !item.isChecked, let match else { return false }
+        return match.isCheaperThanTarget
+    }
+
+    @ViewBuilder
+    private func dealBadge(for match: GSAShoppingItemMatch) -> some View {
+        if let offer = match.bestOffer, let price = offer.bestPriceCents {
+            let chain = ChainBrand.shortName(for: offer.chain, fallback: offer.chainName)
+            HStack(spacing: 5) {
+                Image(systemName: "tag.fill")
+                    .font(.system(size: 9, weight: .bold))
+
+                if let pct = offer.formattedDiscount {
+                    Text(pct)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                }
+
+                Text(shouldStrikeSavedPrice ? chain : "\(euroString(cents: price)) · \(chain)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+
+                if let km = offer.location?.badgeText {
+                    Text("· \(km)")
+                        .font(.caption2.monospacedDigit())
+                        .opacity(0.88)
+                }
+
+                if match.offers.count > 1 {
+                    Text("+\(match.offers.count - 1)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(.white.opacity(0.22), in: Capsule())
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.pwDeal, in: Capsule())
+        } else if match.isCheaperThanTarget,
+                  let listing = match.cheapestListing,
+                  let price = listing.price?.priceCents {
+            let chain = ChainBrand.shortName(for: listing.chain, fallback: listing.chainName)
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 10, weight: .bold))
+                Text(shouldStrikeSavedPrice ? "Günstiger · \(chain)" : "Günstiger: \(euroString(cents: price)) · \(chain)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.pwEmerald, in: Capsule())
+        }
     }
 }

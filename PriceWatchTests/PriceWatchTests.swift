@@ -52,4 +52,36 @@ final class PriceWatchTests: XCTestCase {
         XCTAssertNil(validatedSupabaseURL("https://"))
         XCTAssertNil(validatedSupabaseURL(""))
     }
+
+    // MARK: - GSA Models
+
+    func testGSAOfferDecodingAndBestPrice() throws {
+        let json = """
+        {
+            "id": 40596347,
+            "report_count": 0,
+            "chain": "netto-md",
+            "chain_name": "Netto Marken-Discount",
+            "title": "Paulaner Spezi",
+            "brand": "Paulaner",
+            "price_cents": 69,
+            "regular_price_cents": 99,
+            "discount_percent": 30.3,
+            "app_price_cents": 59,
+            "valid_from": "2026-12-07",
+            "valid_to": "2026-12-12",
+            "unit_price": { "cents": 209, "eur": 2.09, "per": "l" },
+            "location": { "status": "near", "distance_km": 2.8, "store": null }
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let offer = try decoder.decode(GSAOffer.self, from: Data(json.utf8))
+
+        XCTAssertEqual(offer.chainName, "Netto Marken-Discount")
+        XCTAssertEqual(offer.bestPriceCents, 59)
+        XCTAssertEqual(offer.formattedDiscount, "−30%")
+        XCTAssertEqual(offer.validityLabel, "bis 12.12.")
+        XCTAssertEqual(offer.location?.badgeText, "2,8 km")
+    }
 }

@@ -20,12 +20,16 @@
 		CC40000000000000000000D4 /* AuthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB40000000000000000000C4 /* AuthView.swift */; };
 		CC50000000000000000000D5 /* AuthViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB50000000000000000000C5 /* AuthViewModel.swift */; };
 		CC60000000000000000000D6 /* ListsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB60000000000000000000C6 /* ListsView.swift */; };
-		CC70000000000000000000D7 /* ListsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB70000000000000000000C7 /* ListsViewModel.swift */; };
 		CC80000000000000000000D8 /* ListDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB80000000000000000000C8 /* ListDetailView.swift */; };
 		CC90000000000000000000D9 /* ItemRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB90000000000000000000C9 /* ItemRowView.swift */; };
 		CCA0000000000000000000DA /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBD0000000000000000000CD /* Theme.swift */; };
 		CCB0000000000000000000DB /* Offer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBE0000000000000000000CE /* Offer.swift */; };
 		CCC0000000000000000000DC /* OffersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBF0000000000000000000CF /* OffersView.swift */; };
+		CCD0000000000000000000DD /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB01000000000000000000D1 /* KeychainStore.swift */; };
+		CCE0000000000000000000DE /* GSAClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB02000000000000000000D2 /* GSAClient.swift */; };
+		CCF0000000000000000000DF /* PocketIDAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB03000000000000000000D3 /* PocketIDAuth.swift */; };
+		CC01000000000000000000E1 /* ShoppingListRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB04000000000000000000D4 /* ShoppingListRepository.swift */; };
+		CC02000000000000000000E2 /* DealNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB05000000000000000000D5 /* DealNotificationManager.swift */; };
 		DD30000000000000000000E3 /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = DD20000000000000000000E2 /* Supabase */; };
 /* End PBXBuildFile section */
 
@@ -64,7 +68,6 @@
 		BB40000000000000000000C4 /* AuthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthView.swift; sourceTree = "<group>"; };
 		BB50000000000000000000C5 /* AuthViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthViewModel.swift; sourceTree = "<group>"; };
 		BB60000000000000000000C6 /* ListsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListsView.swift; sourceTree = "<group>"; };
-		BB70000000000000000000C7 /* ListsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListsViewModel.swift; sourceTree = "<group>"; };
 		BB80000000000000000000C8 /* ListDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListDetailView.swift; sourceTree = "<group>"; };
 		BB90000000000000000000C9 /* ItemRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemRowView.swift; sourceTree = "<group>"; };
 		BBA0000000000000000000CA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -73,6 +76,11 @@
 		BBD0000000000000000000CD /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		BBE0000000000000000000CE /* Offer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Offer.swift; sourceTree = "<group>"; };
 		BBF0000000000000000000CF /* OffersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OffersView.swift; sourceTree = "<group>"; };
+		BB01000000000000000000D1 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		BB02000000000000000000D2 /* GSAClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GSAClient.swift; sourceTree = "<group>"; };
+		BB03000000000000000000D3 /* PocketIDAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketIDAuth.swift; sourceTree = "<group>"; };
+		BB04000000000000000000D4 /* ShoppingListRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShoppingListRepository.swift; sourceTree = "<group>"; };
+		BB05000000000000000000D5 /* DealNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DealNotificationManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -168,6 +176,11 @@
 			children = (
 				BB10000000000000000000C1 /* SupabaseClient.swift */,
 				BBD0000000000000000000CD /* Theme.swift */,
+				BB01000000000000000000D1 /* KeychainStore.swift */,
+				BB02000000000000000000D2 /* GSAClient.swift */,
+				BB03000000000000000000D3 /* PocketIDAuth.swift */,
+				BB04000000000000000000D4 /* ShoppingListRepository.swift */,
+				BB05000000000000000000D5 /* DealNotificationManager.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -205,7 +218,6 @@
 			isa = PBXGroup;
 			children = (
 				BB60000000000000000000C6 /* ListsView.swift */,
-				BB70000000000000000000C7 /* ListsViewModel.swift */,
 				BB80000000000000000000C8 /* ListDetailView.swift */,
 				BB90000000000000000000C9 /* ItemRowView.swift */,
 			);
@@ -373,12 +385,16 @@
 				CC40000000000000000000D4 /* AuthView.swift in Sources */,
 				CC50000000000000000000D5 /* AuthViewModel.swift in Sources */,
 				CC60000000000000000000D6 /* ListsView.swift in Sources */,
-				CC70000000000000000000D7 /* ListsViewModel.swift in Sources */,
 				CC80000000000000000000D8 /* ListDetailView.swift in Sources */,
 				CC90000000000000000000D9 /* ItemRowView.swift in Sources */,
 				CCA0000000000000000000DA /* Theme.swift in Sources */,
 				CCB0000000000000000000DB /* Offer.swift in Sources */,
 				CCC0000000000000000000DC /* OffersView.swift in Sources */,
+				CCD0000000000000000000DD /* KeychainStore.swift in Sources */,
+				CCE0000000000000000000DE /* GSAClient.swift in Sources */,
+				CCF0000000000000000000DF /* PocketIDAuth.swift in Sources */,
+				CC01000000000000000000E1 /* ShoppingListRepository.swift in Sources */,
+				CC02000000000000000000E2 /* DealNotificationManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
