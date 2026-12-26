@@ -84,4 +84,20 @@ final class PriceWatchTests: XCTestCase {
         XCTAssertEqual(offer.validityLabel, "bis 12.12.")
         XCTAssertEqual(offer.location?.badgeText, "2,8 km")
     }
+
+    // MARK: - Primary List Resolution
+
+    func testResolvePrimaryListPrefersPreferredThenWocheneinkaufThenFirst() {
+        let now = Date()
+        let owner = UUID()
+        let hardware = ShoppingList(id: UUID(), ownerId: owner, name: "Baumarkt", color: "blue", icon: "house", createdAt: now, updatedAt: now)
+        let weekly = ShoppingList(id: UUID(), ownerId: owner, name: "Wocheneinkauf", color: "green", icon: "cart", createdAt: now, updatedAt: now)
+        let party = ShoppingList(id: UUID(), ownerId: owner, name: "Party", color: "orange", icon: "gift", createdAt: now, updatedAt: now)
+
+        XCTAssertNil(ShoppingListRepository.resolvePrimaryList(in: [], preferredId: nil))
+        XCTAssertEqual(ShoppingListRepository.resolvePrimaryList(in: [hardware, weekly, party], preferredId: nil)?.id, weekly.id)
+        XCTAssertEqual(ShoppingListRepository.resolvePrimaryList(in: [hardware, weekly, party], preferredId: party.id)?.id, party.id)
+        XCTAssertEqual(ShoppingListRepository.resolvePrimaryList(in: [hardware, weekly, party], preferredId: UUID())?.id, weekly.id)
+        XCTAssertEqual(ShoppingListRepository.resolvePrimaryList(in: [hardware, party], preferredId: nil)?.id, hardware.id)
+    }
 }

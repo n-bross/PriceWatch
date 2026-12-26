@@ -98,25 +98,21 @@ struct ListDetailView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .refreshable {
+                await repo.loadItems(for: list.id, triggerDealRefresh: true)
+            }
             .safeAreaInset(edge: .bottom) { totalBar }
         }
         .background(Color.pwCanvas)
         .navigationTitle(list.name)
         .navigationBarTitleDisplayMode(.large)
         .tint(accentColor)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await repo.refreshDeals(for: openItems, notifyNewDeals: true) }
-                } label: {
-                    Image(systemName: "tag")
-                }
-                .accessibilityLabel("GSA-Angebote aktualisieren")
-            }
-        }
-        .task {
+        .task(id: list.id) {
             repo.observeItems(for: list.id)
             await repo.loadItems(for: list.id, triggerDealRefresh: true)
+        }
+        .onChange(of: list.id) { oldId, _ in
+            repo.stopObservingItems(for: oldId)
         }
         .onDisappear {
             repo.stopObservingItems(for: list.id)

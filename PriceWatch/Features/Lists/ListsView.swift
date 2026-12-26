@@ -2,8 +2,10 @@
 //  ListsView.swift
 //  PriceWatch
 //
-//  Shopping lists overview with live GSA deal counts, savings summary,
-//  and hybrid Supabase/local storage indicator.
+//  Listen tab root: opens directly into the primary/active shopping list
+//  ("Wocheneinkauf" by default, auto-created if missing), while keeping
+//  multi-list switching, "Neue Liste", and "Alle Listen" unobtrusively
+//  available via a compact toolbar menu.
 //
 
 import SwiftUI
@@ -13,6 +15,182 @@ struct ListsView: View {
     @ObservedObject var gsaSettings = GSASettingsStore.shared
 
     @State private var isAddingList = false
+    @State private var editingList: ShoppingList?
+    @State private var isShowingAllLists = false
+
+    private var ensureListTrigger: String {
+        "\(repo.lists.isEmpty)|\(repo.isLoadingLists)|\(isShowingAllLists)"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let activeList = repo.activeList {
+                    ListDetailView(list: activeList)
+                        .id(activeList.id)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                refreshButton(for: activeList)
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                listSwitcherMenu(activeList: activeList)
+                            }
+                        }
+                } else if repo.isLoadingLists || repo.isEnsuringPrimaryList {
+                    ProgressView("Lade Einkaufsliste …")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.pwCanvas)
+                        .navigationTitle(ShoppingListRepository.defaultListName)
+                } else {
+                    emptyFallbackState
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.pwCanvas)
+                        .navigationTitle(ShoppingListRepository.defaultListName)
+                }
+            }
+            .task(id: ensureListTrigger) {
+                guard repo.activeList == nil,
+                      !repo.isLoadingLists,
+                      !repo.isEnsuringPrimaryList,
+                      !isShowingAllLists,
+                      repo.errorMessage == nil
+                else { return }
+                await repo.ensurePrimaryList()
+            }
+            .sheet(isPresented: $isAddingList) {
+                NewListSheet { name, color, icon in
+                    _ = try await repo.createList(name: name, color: color, icon: icon)
+                }
+                .presentationDetents([.medium])
+            }
+            .sheet(item: $editingList) { list in
+                NewListSheet(existing: list) { name, color, icon in
+                    try await repo.updateList(list, name: name, color: color, icon: icon)
+                }
+                .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $isShowingAllLists) {
+                AllListsSheet { list in
+                    repo.selectList(list)
+                    isShowingAllLists = false
+                }
+            }
+            .alert(
+                "Fehler",
+                isPresented: Binding(
+                    get: { repo.errorMessage != nil },
+                    set: { if !$0 { repo.errorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(repo.errorMessage ?? "")
+            }
+        }
+    }
+
+    private func refreshButton(for list: ShoppingList) -> some View {
+        Button {
+            Task {
+                await repo.loadItems(for: list.id, triggerDealRefresh: false)
+                await repo.refreshAllDeals(notifyNewDeals: true)
+            }
+        } label: {
+            if repo.isRefreshingDeals {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "arrow.triangle.2.circlepath")
+            }
+        }
+        .accessibilityLabel("GSA-Angebote aktualisieren")
+    }
+
+    private func listSwitcherMenu(activeList: ShoppingList) -> some View {
+        Menu {
+            if repo.lists.count > 1 {
+                Section("Liste wechseln") {
+                    ForEach(repo.lists) { candidate in
+                        Button {
+                            repo.selectList(candidate)
+                        } label: {
+                            Label(
+                                candidate.name,
+                                systemImage: candidate.id == activeList.id ? "checkmark" : candidate.icon
+                            )
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    isAddingList = true
+                } label: {
+                    Label("Neue Liste", systemImage: "plus")
+                }
+
+                Button {
+                    editingList = activeList
+                } label: {
+                    Label("Liste bearbeiten", systemImage: "pencil")
+                }
+
+                Button {
+                    isShowingAllLists = true
+                } label: {
+                    Label("Alle Listen", systemImage: "list.bullet")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("Listen-Menü")
+    }
+
+    private var emptyFallbackState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "checklist")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("Einkaufsliste nicht verfügbar")
+                .font(.headline)
+            Text("Erstelle deine Hauptliste oder lade die Listen erneut.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button {
+                Task {
+                    repo.errorMessage = nil
+                    await repo.loadLists()
+                    await repo.ensurePrimaryList()
+                }
+            } label: {
+                Text("\(ShoppingListRepository.defaultListName) öffnen")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color.pwEmerald, in: Capsule())
+            }
+            .padding(.top, 4)
+        }
+        .padding(.horizontal, 28)
+    }
+}
+
+// MARK: - All Lists Management Sheet
+
+struct AllListsSheet: View {
+    let onSelectList: (ShoppingList) -> Void
+
+    @ObservedObject var repo = ShoppingListRepository.shared
+    @ObservedObject var gsaSettings = GSASettingsStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isAddingList = false
+    @State private var didCreateList = false
     @State private var editingList: ShoppingList?
 
     var body: some View {
@@ -28,11 +206,14 @@ struct ListsView: View {
                     } else {
                         VStack(spacing: 10) {
                             ForEach(repo.lists) { list in
-                                NavigationLink(value: list) {
+                                Button {
+                                    onSelectList(list)
+                                } label: {
                                     ListCardRow(
                                         list: list,
                                         openCount: repo.openItems(for: list.id).count,
-                                        dealCount: repo.dealCount(for: list.id)
+                                        dealCount: repo.dealCount(for: list.id),
+                                        isSelected: repo.activeList?.id == list.id
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -55,29 +236,16 @@ struct ListsView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.top, 12)
                 .padding(.bottom, 28)
             }
             .background(Color.pwCanvas)
-            .navigationTitle("Listen")
-            .navigationDestination(for: ShoppingList.self) { list in
-                ListDetailView(list: list)
-            }
+            .navigationTitle("Alle Listen")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await repo.refreshAllDeals(notifyNewDeals: true) }
-                    } label: {
-                        if repo.isRefreshingDeals {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                    .accessibilityLabel("GSA-Angebote für alle Listen prüfen")
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Fertig") { dismiss() }
                 }
-
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         isAddingList = true
@@ -92,9 +260,15 @@ struct ListsView: View {
                 await repo.loadLists()
                 await repo.refreshAllDeals(notifyNewDeals: true)
             }
-            .sheet(isPresented: $isAddingList) {
+            .sheet(isPresented: $isAddingList, onDismiss: {
+                if didCreateList {
+                    didCreateList = false
+                    dismiss()
+                }
+            }) {
                 NewListSheet { name, color, icon in
-                    try await repo.createList(name: name, color: color, icon: icon)
+                    _ = try await repo.createList(name: name, color: color, icon: icon)
+                    didCreateList = true
                 }
                 .presentationDetents([.medium])
             }
@@ -104,18 +278,8 @@ struct ListsView: View {
                 }
                 .presentationDetents([.medium])
             }
-            .alert(
-                "Fehler",
-                isPresented: Binding(
-                    get: { repo.errorMessage != nil },
-                    set: { if !$0 { repo.errorMessage = nil } }
-                )
-            ) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(repo.errorMessage ?? "")
-            }
         }
+        .presentationDetents([.medium, .large])
     }
 
     private var summaryBar: some View {
@@ -198,6 +362,7 @@ struct ListCardRow: View {
     let list: ShoppingList
     let openCount: Int
     let dealCount: Int
+    var isSelected: Bool = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -235,14 +400,23 @@ struct ListCardRow: View {
                 .background(Color.pwDealTint, in: Capsule())
             }
 
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(Color.pwEmerald)
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(Color.pwSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.pwBorder))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isSelected ? Color.pwEmerald.opacity(0.6) : Color.pwBorder)
+        )
     }
 }
 

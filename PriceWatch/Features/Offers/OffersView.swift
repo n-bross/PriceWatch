@@ -301,7 +301,7 @@ struct OffersView: View {
             ForEach(viewModel.listings) { listing in
                 GSAListingRow(listing: listing) {
                     Task {
-                        guard let listId = repo.lists.first?.id else { return }
+                        guard let listId = await repo.ensurePrimaryList()?.id else { return }
                         let added = await repo.addItem(
                             to: listId,
                             name: listing.name,
@@ -657,7 +657,7 @@ struct OfferDetailSheet: View {
 
                         Button {
                             Task {
-                                await onAddToList(selectedListId ?? repo.lists.first?.id)
+                                await onAddToList(selectedListId ?? repo.activeList?.id)
                                 dismiss()
                             }
                         } label: {
@@ -681,7 +681,7 @@ struct OfferDetailSheet: View {
                 }
             }
             .onAppear {
-                selectedListId = repo.lists.first?.id
+                selectedListId = repo.activeList?.id
             }
         }
         .presentationDetents([.medium, .large])
