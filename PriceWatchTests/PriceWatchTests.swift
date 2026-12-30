@@ -172,6 +172,14 @@ final class PriceWatchTests: XCTestCase {
         XCTAssertEqual(RecipeImporter.parse(html: bare)?.imageURL, "https://example.com/b.jpg?a=1&b=2")
     }
 
+    func testRecipeDurationRejectsHugeNumbers() {
+        XCTAssertEqual(RecipeImporter.minutes("PT1H30M"), 90)
+        XCTAssertEqual(RecipeImporter.minutes("P1DT2H"), 1560)
+        XCTAssertNil(RecipeImporter.minutes("PT9223372036854775807H"))
+        XCTAssertNil(RecipeImporter.minutes("P9223372036854775807D"))
+        XCTAssertNil(RecipeImporter.minutes("PT99999999999999999999M"))
+    }
+
     func testRecipeFromText() throws {
         let recipe = try XCTUnwrap(RecipeImporter.parse(text: "Rührei\nZutaten:\n4 Eier\n1 Prise Salz\nZubereitung:\nEier verquirlen.\nBraten."))
         XCTAssertEqual(recipe.title, "Rührei")

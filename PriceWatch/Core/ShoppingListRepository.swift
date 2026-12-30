@@ -685,16 +685,35 @@ final class ShoppingListRepository: ObservableObject {
         guard let session = supabaseSession, let snapshot = readLocalSnapshot() else { return }
         for list in waitingLocalLists {
             do {
-                let created = NewShoppingList(ownerId: session.user.id, name: list.name, color: list.color, icon: list.icon)
-                try await supabase.from("shopping_lists").insert(created).execute()
-                markUploaded([list])  // the list exists now; a failing item must not create it a second time
-                let copies = (snapshot.itemsByList[list.id.uuidString] ?? []).map { item in
-                    ListItem(id: UUID(), listId: created.id, name: item.name, quantity: item.quantity, unit: item.unit,
+                // A list created by an earlier, interrupted upload is reused and only its missing items are added.
+                var destinations = UserDefaults.standard.dictionary(forKey: Self.destinationsKey) as? [String: String] ?? [:]
+                var listId: UUID?
+                var present = Set<UUID>()
+                if let saved = destinations[list.id.uuidString].flatMap(UUID.init(uuidString:)) {
+                    let found: [IdRow] = try await supabase.from("shopping_lists").select("id").eq("id", value: saved).execute().value
+                    if !found.isEmpty {
+                        listId = saved
+                        let rows: [IdRow] = try await supabase.from("list_items").select("id").eq("list_id", value: saved).execute().value
+                        present = Set(rows.map(\.id))
+                    }
+                }
+                if listId == nil {
+                    let created = NewShoppingList(ownerId: session.user.id, name: list.name, color: list.color, icon: list.icon)
+                    try await supabase.from("shopping_lists").insert(created).execute()
+                    destinations[list.id.uuidString] = created.id.uuidString
+                    UserDefaults.standard.set(destinations, forKey: Self.destinationsKey)
+                    listId = created.id
+                }
+                guard let listId else { break }
+                // The local item ids are kept, so a retry can tell which items already made it.
+                let copies = (snapshot.itemsByList[list.id.uuidString] ?? []).filter { !present.contains($0.id) }.map { item in
+                    ListItem(id: item.id, listId: listId, name: item.name, quantity: item.quantity, unit: item.unit,
                              priceCents: item.priceCents, isChecked: item.isChecked, position: item.position, createdBy: session.user.id,
                              createdAt: item.createdAt, updatedAt: item.updatedAt, checkedAt: item.checkedAt,
                              category: item.category, store: item.store, productKey: item.productKey)
                 }
                 guard await insert(copies) else { break }
+                markUploaded([list])
             } catch {
                 errorMessage = error.localizedDescription
                 break
@@ -705,6 +724,9 @@ final class ShoppingListRepository: ObservableObject {
     }
 
     private static let uploadedKey = "pw.uploaded_local_lists"
+    /// Local list id -> id of the cloud list made from it, so an interrupted upload can resume.
+    private static let destinationsKey = "pw.local_list_destinations"
+    private struct IdRow: Decodable { let id: UUID }
 
     private func markUploaded(_ done: [ShoppingList]) {
         let known = UserDefaults.standard.stringArray(forKey: Self.uploadedKey) ?? []

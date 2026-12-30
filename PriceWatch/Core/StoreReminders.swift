@@ -63,6 +63,8 @@ final class StoreReminders: NSObject, ObservableObject, CLLocationManagerDelegat
     }
 
     func remove(_ reminder: StoreReminder) {
+        // reschedule() only knows the remaining reminders, so this one's request is cancelled here.
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.prefix + reminder.id.uuidString])
         reminders.removeAll { $0.id == reminder.id }
         store()
     }
