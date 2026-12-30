@@ -8,24 +8,6 @@
 
 import Foundation
 
-enum GSAOfferSort: String, CaseIterable, Identifiable {
-    case discount
-    case price
-    case unitPrice = "unit_price"
-    case chain
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .discount: "Höchster Rabatt"
-        case .price: "Günstigster Preis"
-        case .unitPrice: "Grundpreis"
-        case .chain: "Supermarkt A–Z"
-        }
-    }
-}
-
 enum GSAClientError: LocalizedError {
     case invalidBaseURL
     case httpError(status: Int, detail: String?)
@@ -38,12 +20,13 @@ enum GSAClientError: LocalizedError {
             return "Ungültige GSA-Serveradresse. Bitte in den Einstellungen prüfen."
         case .httpError(let status, let detail):
             if status == 401 { return "Pocket-ID-Sitzung abgelaufen. Bitte erneut entsperren." }
+            if status == 429 { return "GSA hat gerade zu viele Anfragen. Bitte kurz warten." }
             if let detail, !detail.isEmpty { return detail }
             return "GSA-Server meldet Fehler \(status)."
         case .decodingFailed(let msg):
             return "Antwort vom GSA-Server unverständlich (\(msg))."
         case .network(let err):
-            return "GSA-Server nicht erreichbar (Tailscale/WLAN aktiv?): \(err.localizedDescription)"
+            return "GSA ist gerade nicht erreichbar: \(err.localizedDescription)"
         }
     }
 }
@@ -52,7 +35,10 @@ enum GSAClientError: LocalizedError {
 @MainActor
 final class GSASettingsStore: ObservableObject {
     static let shared = GSASettingsStore()
-    static let defaultBaseURL = "https://shipyard-1.tail179a46.ts.net:8477"
+    /// Public price server; works without Tailscale and without a login.
+    static let defaultBaseURL = "https://t3os-vps.tail179a46.ts.net:8443"
+    /// Collecting server in the tailnet. The Pocket ID login lives here; its price search is too slow for the app.
+    static let loginBaseURL = URL(string: "https://shipyard-1.tail179a46.ts.net:8477")!
 
     private enum Keys {
         static let baseURL = "gsa.base_url"
@@ -63,6 +49,8 @@ final class GSASettingsStore: ObservableObject {
         static let alertsEnabled = "gsa.alerts_enabled"
         static let alertMinDiscount = "gsa.alert_min_discount"
         static let lockOnLaunch = "gsa.lock_on_launch"
+        static let appPrices = "gsa.app_prices"
+        static let delivery = "gsa.delivery"
     }
 
     @Published var baseURLString: String {
@@ -89,19 +77,35 @@ final class GSASettingsStore: ObservableObject {
     @Published var lockOnLaunch: Bool {
         didSet { UserDefaults.standard.set(lockOnLaunch, forKey: Keys.lockOnLaunch) }
     }
+    /// Also count prices that need a shop's app or loyalty card.
+    @Published var appPrices: Bool {
+        didSet { UserDefaults.standard.set(appPrices, forKey: Keys.appPrices) }
+    }
+    /// Also count delivery services without a shop nearby.
+    @Published var delivery: Bool {
+        didSet { UserDefaults.standard.set(delivery, forKey: Keys.delivery) }
+    }
 
     private init() {
         let d = UserDefaults.standard
         let storedURL = d.string(forKey: Keys.baseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.baseURLString = (storedURL?.isEmpty == false) ? storedURL! : Self.defaultBaseURL
+        // The former default has no product search; whoever had saved it moves to the new server.
+        let usable = storedURL.flatMap { $0.isEmpty || $0.contains(":8477") || $0.contains(":8077") ? nil : $0 }
+        self.baseURLString = usable ?? Self.defaultBaseURL
         self.zipCode = d.string(forKey: Keys.zipCode) ?? ""
         self.placeName = d.string(forKey: Keys.placeName) ?? ""
         let savedRadius = d.double(forKey: Keys.radiusKm)
-        self.radiusKm = savedRadius > 0 ? savedRadius : 15
+        self.radiusKm = savedRadius > 0 ? savedRadius : 25
         self.preferredChains = d.stringArray(forKey: Keys.preferredChains) ?? []
         self.alertsEnabled = d.object(forKey: Keys.alertsEnabled) as? Bool ?? true
         self.alertMinDiscount = d.object(forKey: Keys.alertMinDiscount) as? Int ?? 10
         self.lockOnLaunch = d.object(forKey: Keys.lockOnLaunch) as? Bool ?? false
+        self.appPrices = d.bool(forKey: Keys.appPrices)
+        self.delivery = d.bool(forKey: Keys.delivery)
+    }
+
+    var region: GSARegion {
+        GSARegion(zip: normalizedZip, radiusKm: radiusKm, chains: preferredChains, appPrices: appPrices, delivery: delivery)
     }
 
     var normalizedZip: String? {
@@ -130,21 +134,65 @@ final class GSASettingsStore: ObservableObject {
     }
 }
 
-/// Stateless async HTTP client for GSA. Safe to call from foreground views or BGAppRefreshTask.
+/// Where and how prices are looked up.
+struct GSARegion: Hashable, Sendable {
+    var zip: String?
+    var radiusKm: Double
+    var chains: [String]
+    var appPrices: Bool
+    var delivery: Bool
+
+    fileprivate func queryItems(chain: String? = nil) -> [URLQueryItem] {
+        var items: [URLQueryItem] = []
+        if let zip {
+            items += [URLQueryItem(name: "zip", value: zip), URLQueryItem(name: "radius_km", value: String(Int(radiusKm)))]
+        }
+        if appPrices { items.append(URLQueryItem(name: "app", value: "true")) }
+        for slug in chain.map({ [$0] }) ?? chains { items.append(URLQueryItem(name: "chain", value: slug)) }
+        return items
+    }
+
+    /// Without a postcode every shop counts, because nobody knows what is near.
+    fileprivate func allows(distanceKm: Double?) -> Bool { delivery || zip == nil || distanceKm != nil }
+}
+
+/// Answers of the last two hours, so opening a list does not ask for everything again.
+/// Prices change once a day; pulling down asks anew.
+private actor MatchCache {
+    private var entries: [String: (at: Date, match: ItemMatch?)] = [:]
+
+    private var running: [String: Task<ItemMatch?, Error>] = [:]
+
+    func value(_ key: String, fresh: Bool, load: @escaping @Sendable () async throws -> ItemMatch?) async throws -> ItemMatch? {
+        if !fresh, let entry = entries[key], Date().timeIntervalSince(entry.at) < 2 * 3600 { return entry.match }
+        // Two screens asking at the same time share one request.
+        if let task = running[key] { return try await task.value }
+        let task = Task { try await load() }
+        running[key] = task
+        defer { running[key] = nil }
+        let match = try await task.value
+        if entries.count > 400 { entries.removeAll() }
+        entries[key] = (Date(), match)
+        return match
+    }
+}
+
+/// Async HTTP client for GSA. Safe to call from foreground views or BGAppRefreshTask.
 final class GSAClient: Sendable {
     static let shared = GSAClient()
 
     private let session: URLSession
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
+    private let matches = MatchCache()
 
     init(session: URLSession? = nil) {
         if let session {
             self.session = session
         } else {
             let cfg = URLSessionConfiguration.default
-            cfg.timeoutIntervalForRequest = 12
-            cfg.timeoutIntervalForResource = 25
+            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForResource = 30
             self.session = URLSession(configuration: cfg)
         }
 
@@ -163,10 +211,6 @@ final class GSAClient: Sendable {
         return url
     }
 
-    private func currentBearerToken() async -> String? {
-        await MainActor.run { PocketIDAuth.shared.session?.token }
-    }
-
     private func makeURL(path: String, queryItems: [URLQueryItem] = [], baseURL: URL? = nil) async throws -> URL {
         let root: URL
         if let baseURL {
@@ -180,6 +224,8 @@ final class GSAClient: Sendable {
         let nonEmpty = queryItems.filter { $0.value != nil }
         if !nonEmpty.isEmpty {
             components.queryItems = nonEmpty
+            // URLComponents leaves "+" alone, but servers read it as a space; product keys are full of it.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         guard let url = components.url else { throw GSAClientError.invalidBaseURL }
         return url
@@ -188,14 +234,8 @@ final class GSAClient: Sendable {
     private func perform<T: Decodable>(_ request: URLRequest, bearerToken: String? = nil) async throws -> T {
         var req = request
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let token: String?
-        if let bearerToken {
-            token = bearerToken
-        } else {
-            token = await currentBearerToken()
-        }
-        if let token, !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
 
         let data: Data
@@ -203,7 +243,7 @@ final class GSAClient: Sendable {
         do {
             (data, response) = try await session.data(for: req)
         } catch {
-            if error is CancellationError { throw error }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw GSAClientError.network(error)
         }
 
@@ -245,121 +285,169 @@ final class GSAClient: Sendable {
         return try await perform(req)
     }
 
-    func fetchChains() async throws -> [GSAChain] {
-        let url = try await makeURL(path: "v1/chains")
-        return try await perform(URLRequest(url: url))
-    }
-
     func fetchPostcode(_ zip: String, radiusKm: Double) async throws -> GSAPostcodeInfo {
-        let url = try await makeURL(
-            path: "v1/postcodes/\(zip)",
-            queryItems: [URLQueryItem(name: "radius_km", value: String(radiusKm))]
+        try await get("v1/postcodes/\(zip)", [URLQueryItem(name: "radius_km", value: String(Int(radiusKm)))])
+    }
+
+    func categories(region: GSARegion) async throws -> [GSACategory] {
+        var place = region
+        place.chains = []
+        place.appPrices = false
+        let answer: GSACategories = try await get("v1/categories", place.queryItems())
+        return answer.items
+    }
+
+    /// Current (`now`) or announced (`soon`) offers, best discount first.
+    func deals(region: GSARegion, soon: Bool, chain: String? = nil, category: String? = nil, limit: Int = 40, offset: Int = 0) async throws -> GSADeals {
+        var place = region
+        place.chains = []
+        var query = place.queryItems(chain: chain)
+        query += [URLQueryItem(name: "when", value: soon ? "soon" : "now"), URLQueryItem(name: "limit", value: String(limit)),
+                  URLQueryItem(name: "offset", value: String(offset))]
+        if let category { query.append(URLQueryItem(name: "category", value: category)) }
+        return try await get("v1/deals", query)
+    }
+
+    /// Product search. `perBrand` returns the cheapest product of each brand, sorted by unit price.
+    func families(_ text: String?, region: GSARegion, chain: String? = nil, category: String? = nil,
+                  perBrand: Bool = false, onlyOffers: Bool = false, limit: Int = 40) async throws -> GSAFamilySearch {
+        var query = region.queryItems(chain: chain) + [URLQueryItem(name: "limit", value: String(limit))]
+        if let text { query.append(URLQueryItem(name: "q", value: text)) }
+        if let category { query.append(URLQueryItem(name: "category", value: category)) }
+        if perBrand { query.append(URLQueryItem(name: "per_brand", value: "true")) }
+        if onlyOffers { query.append(URLQueryItem(name: "only_offers", value: "true")) }
+        return try await get("v1/families", query)
+    }
+
+    /// All prices of one product with history and the next expected offer.
+    func prices(key: String, region: GSARegion) async throws -> GSAFamilyPrices {
+        var place = region
+        place.chains = []
+        return try await get("v1/families/prices", place.queryItems() + [URLQueryItem(name: "key", value: key)])
+    }
+
+    /// Pictures come as addresses relative to the server.
+    static func pictureURL(_ path: String?, base: URL?) -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        if path.hasPrefix("https://") { return URL(string: path) }
+        guard path.hasPrefix("/"), let base else { return nil }
+        return URL(string: path, relativeTo: base)?.absoluteURL
+    }
+
+    // MARK: - Shopping list
+
+    /// Products that could be meant by a list item, best unit price first.
+    func candidates(for item: ListItem, region: GSARegion, limit: Int = 12) async throws -> [GSAFamily] {
+        let slug = item.category == nil ? GroceryCategory.recognise(item.name).gsaSlug : nil
+        let name = Self.searchName(item.name)
+        var found: [GSAFamily] = []
+        if let slug {
+            found = try await families(name, region: region, chain: item.store, category: slug, perBrand: true, limit: limit).items
+        }
+        if found.isEmpty {
+            found = try await families(name, region: region, chain: item.store, perBrand: true, limit: limit).items
+        }
+        // Wet wipes are cheaper per piece than toilet paper and would always win.
+        let wantsWet = name.localizedCaseInsensitiveContains("feucht")
+        return found.filter {
+            $0.best?.priceCents != nil && region.allows(distanceKm: $0.best?.distanceKm)
+                && (wantsWet || !$0.name.localizedCaseInsensitiveContains("feucht"))
+        }
+    }
+
+    /// Everyday words the shops don't print on their products.
+    static func searchName(_ name: String) -> String {
+        let everyday = ["klopapier": "Toilettenpapier", "klorollen": "Toilettenpapier", "möhre": "Karotten", "möhren": "Karotten", "zewa": "Küchenrolle",
+                        "spüli": "Spülmittel", "o-saft": "Orangensaft", "porree": "Lauch"]
+        return everyday[name.lowercased().trimmingCharacters(in: .whitespaces)] ?? name
+    }
+
+    /// Cheapest current way to buy the item, or nil if GSA knows no price for it.
+    func match(_ item: ListItem, region: GSARegion, fresh: Bool = false) async throws -> ItemMatch? {
+        let cacheKey = [item.productKey ?? item.name.lowercased(), item.store ?? "", item.category ?? "", "\(region)"].joined(separator: "|")
+        return try await matches.value(cacheKey, fresh: fresh) { try await self.lookUp(item, region: region) }?.assigned(to: item.id)
+    }
+
+    private func lookUp(_ item: ListItem, region: GSARegion) async throws -> ItemMatch? {
+        var key = item.productKey, size: String?
+        if key == nil, let best = try await candidates(for: item, region: region, limit: 6).first {
+            key = best.key
+            size = best.best?.size?.key
+        }
+        guard let key else { return nil }
+        return Self.bestMatch(itemId: item.id, in: try await prices(key: key, region: region), size: size, store: item.store, region: region)
+    }
+
+    /// Picks the pack and shop from a product's price table.
+    static func bestMatch(itemId: UUID, in product: GSAFamilyPrices, size: String?, store: String?, region: GSARegion) -> ItemMatch? {
+        func allowed(_ row: GSAPriceRow) -> Bool {
+            guard region.allows(distanceKm: row.distanceKm) else { return false }
+            if let store { return row.chain == store }
+            return region.chains.isEmpty || region.chains.contains(row.chain)
+        }
+        func cheapest(_ size: GSASizePrices) -> GSAPriceRow? {
+            size.rows.filter { $0.isCurrent && allowed($0) }.min { $0.priceCents! < $1.priceCents! }
+        }
+        let options = product.sizes.compactMap { size in cheapest(size).map { (size: size, row: $0) } }
+        // A named pack first; otherwise the best price per kilo or litre, packs without one last.
+        guard let choice = options.first(where: { $0.size.key == size })
+            ?? options.min(by: { ($0.row.unitPrice?.cents ?? .max, $0.row.priceCents!) < ($1.row.unitPrice?.cents ?? .max, $1.row.priceCents!) }),
+            let price = choice.row.priceCents else { return nil }
+        let row = choice.row
+        let soon = choice.size.rows
+            .filter { $0.upcoming == true && allowed($0) && ($0.priceCents ?? .max) < price }
+            .min { $0.priceCents! < $1.priceCents! }
+        return ItemMatch(
+            itemId: itemId, key: product.key, name: product.name, category: product.category, picture: product.picture,
+            chain: row.chain, chainName: row.chainName, distanceKm: row.distanceKm,
+            sizeLabel: choice.size.key == "?" ? nil : choice.size.label, sizeTotal: choice.size.total, sizeUnit: choice.size.unit,
+            priceCents: price, unitPrice: row.unitPrice, isOffer: row.offer != nil,
+            regularCents: row.offer == nil ? nil : choice.size.regularCents(for: row), validTo: row.offer?.validTo,
+            upcoming: soon.map { UpcomingOffer(chainName: $0.chainName, cents: $0.priceCents!, from: $0.offer?.validFrom, to: $0.offer?.validTo) },
+            next: choice.size.next
         )
-        return try await perform(URLRequest(url: url))
     }
 
-    func fetchOffers(
-        query: String? = nil,
-        chains: [String] = [],
-        zip: String? = nil,
-        radiusKm: Double = 15,
-        sort: GSAOfferSort = .discount,
-        minDiscount: Double? = nil,
-        limit: Int = 80
-    ) async throws -> GSAOffersResponse {
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "sort", value: sort.rawValue),
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "dedupe", value: "true"),
-        ]
-        if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
-            items.append(URLQueryItem(name: "q", value: q))
+    /// Matches a whole list, four items at a time. Throws only if nothing could be looked up.
+    func match(_ items: [ListItem], region: GSARegion, fresh: Bool = false,
+               onResult: (@MainActor @Sendable (UUID, ItemMatch?) -> Void)? = nil) async throws -> [ItemMatch] {
+        var found: [ItemMatch] = [], failure: Error?, answered = 0
+        try await withThrowingTaskGroup(of: (UUID, Result<ItemMatch?, Error>).self) { group in
+            var waiting = items.makeIterator()
+            func start(_ item: ListItem) {
+                group.addTask {
+                    do { return (item.id, .success(try await self.match(item, region: region, fresh: fresh))) }
+                    catch { return (item.id, .failure(error)) }
+                }
+            }
+            for _ in 0..<4 { if let item = waiting.next() { start(item) } }
+            while let (id, result) = try await group.next() {
+                try Task.checkCancellation()
+                switch result {
+                case .success(let match):
+                    answered += 1
+                    if let match { found.append(match) }
+                    await onResult?(id, match)
+                case .failure(let error):
+                    failure = error
+                }
+                if let item = waiting.next() { start(item) }
+            }
         }
-        for c in chains {
-            items.append(URLQueryItem(name: "chain", value: c))
-        }
-        if let zip {
-            items.append(URLQueryItem(name: "zip", value: zip))
-            items.append(URLQueryItem(name: "radius_km", value: String(radiusKm)))
-        }
-        if let minDiscount, minDiscount > 0 {
-            items.append(URLQueryItem(name: "min_discount", value: String(minDiscount)))
-        }
-        let url = try await makeURL(path: "v1/offers", queryItems: items)
-        return try await perform(URLRequest(url: url))
+        if answered == 0, let failure { throw failure }
+        return found
     }
 
-    func searchListings(
-        query: String,
-        chains: [String] = [],
-        zip: String? = nil,
-        radiusKm: Double = 15,
-        sort: String = "relevance",
-        limit: Int = 40
-    ) async throws -> GSASearchResponse {
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "sort", value: sort),
-            URLQueryItem(name: "limit", value: String(limit)),
-        ]
-        for c in chains {
-            items.append(URLQueryItem(name: "chain", value: c))
-        }
-        if let zip {
-            items.append(URLQueryItem(name: "zip", value: zip))
-            items.append(URLQueryItem(name: "radius_km", value: String(radiusKm)))
-        }
-        let url = try await makeURL(path: "v1/products/search", queryItems: items)
-        return try await perform(URLRequest(url: url))
+    private func get<T: Decodable>(_ path: String, _ query: [URLQueryItem]) async throws -> T {
+        try await perform(URLRequest(url: try await makeURL(path: path, queryItems: query)))
     }
+}
 
-    func fetchPrices(
-        productId: Int?,
-        listingId: Int?,
-        zip: String? = nil,
-        radiusKm: Double = 15
-    ) async throws -> GSAPricesResponse {
-        var items: [URLQueryItem] = []
-        if let productId {
-            items.append(URLQueryItem(name: "product_id", value: String(productId)))
-        }
-        if let listingId {
-            items.append(URLQueryItem(name: "listing_id", value: String(listingId)))
-        }
-        if let zip {
-            items.append(URLQueryItem(name: "zip", value: zip))
-            items.append(URLQueryItem(name: "radius_km", value: String(radiusKm)))
-        }
-        let url = try await makeURL(path: "v1/prices", queryItems: items)
-        return try await perform(URLRequest(url: url))
-    }
-
-    func matchShoppingItems(
-        _ listItems: [ListItem],
-        zip: String?,
-        radiusKm: Double,
-        chains: [String]? = nil
-    ) async throws -> GSAShoppingMatchResponse {
-        let payloadItems = listItems.prefix(60).map { item in
-            GSAShoppingMatchRequestItem(
-                id: item.id.uuidString,
-                name: item.name,
-                targetPriceCents: item.priceCents,
-                currentPriceCents: item.priceCents
-            )
-        }
-        let body = GSAShoppingMatchRequest(
-            items: payloadItems,
-            zip: zip,
-            radiusKm: radiusKm,
-            chains: (chains?.isEmpty == false) ? chains : nil,
-            maxOffersPerItem: 5
-        )
-        let url = try await makeURL(path: "v1/shopping/match")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try encoder.encode(body)
-        return try await perform(req)
+private extension ItemMatch {
+    /// The same answer for another list item with the same name.
+    func assigned(to id: UUID) -> ItemMatch {
+        ItemMatch(itemId: id, key: key, name: name, category: category, picture: picture, chain: chain, chainName: chainName,
+                  distanceKm: distanceKm, sizeLabel: sizeLabel, sizeTotal: sizeTotal, sizeUnit: sizeUnit, priceCents: priceCents,
+                  unitPrice: unitPrice, isOffer: isOffer, regularCents: regularCents, validTo: validTo, upcoming: upcoming, next: next)
     }
 }

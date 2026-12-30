@@ -15,14 +15,19 @@
 
 ## 🎯 Überblick
 
-**PriceWatch** kombiniert kollaborative Echtzeit-Einkaufslisten (inspiriert von *AnyList*) mit einer intelligenten Supermarkt-Angebotsübersicht für den deutschen Einzelhandel (REWE, ALDI, LIDL, EDEKA, Kaufland, Penny, Netto, dm).
+**PriceWatch** ist eine Einkaufslisten-App im Stil von *AnyList* mit Preisen und Angeboten aus **GSA**. Das Design stammt von der GSA-Webseite.
 
-### ✨ Kernfunktionen
+### ✨ Funktionen
 
-- **⚡ Echtzeit-Einkaufslisten:** Gemeinsame Listen mit sofortiger Synchronisation über **Supabase Realtime** (`postgresChange`-Channels), automatischer Kategorisierung und kompakter AnyList-inspirierter Darstellung.
-- **🏷️ Supermarkt-Angebote & Preisvergleich:** Durchsuchbare Wochenangebote nach Händler inkl. Grundpreis-Berechnung, Rabatt-Prozentanzeige (`discountPercent`) und direkter Übernahme auf die aktive Einkaufsliste.
-- **🔐 Passwordless Auth & Row-Level Security (RLS):** Schneller Login per E-Mail-OTP (`verifyOTP`) und strikte Mandantentrennung direkt in PostgreSQL über Row-Level-Security-Policies.
-- **🔄 Automatische Snake-/CamelCase-Serialisierung:** Maßgeschneiderte `PostgrestClient`-JSON-Coder verbinden idiomatische Swift-Modelle (`camelCase`) nahtlos mit PostgreSQL-Tabellenspalten (`snake_case`).
+- **Listen:** mehrere Listen, Favoriten, zuletzt benutzte und erledigte Artikel, Filter nach Markt, Art und Angebot, Gesamtpreis und Ersparnis. Hinzufügen, Abhaken und Löschen lassen sich ein paar Sekunden lang rückgängig machen.
+- **Teilen:** Einladung per Code oder Link, Abgleich in Echtzeit über Supabase.
+- **Rezepte:** Import von Webseiten (schema.org) oder aus Text, Zeiten, Bewertung, Notizen, Kochansicht, Zutaten beliebig oft auf die Liste.
+- **Wochenplan:** Gerichte pro Tag, Zutaten der Woche auf die Liste.
+- **Angebote:** aktuelle und angekündigte Angebote, Suche mit Preisvergleich, Preisverlauf und das nächste erwartete Angebot.
+- **Barcode:** Produktnamen von Open Food Facts; eigene Namen merkt sich die App.
+- **Erinnerung am Markt**, Farbthemen, hell und dunkel.
+
+Rezepte, Wochenplan, Favoriten und Ersparnis liegen nur auf dem iPhone. GSA kennt Märkte im Umkreis von etwa 50 km um 85567.
 
 ---
 
@@ -31,24 +36,18 @@
 ```text
 PriceWatch/
 ├── PriceWatch/
-│   ├── Core/
-│   │   ├── SupabaseClient.swift     # Supabase-Konfiguration & PostgREST JSON-Encoder/Decoder
-│   │   └── Theme.swift              # Design-Tokens, Farben & Händler-Styling
-│   ├── Models/
-│   │   ├── ShoppingList.swift       # Einkaufslisten-Domänenmodell
-│   │   ├── ListItem.swift           # Listenpositionen inkl. Preis, Menge, Einheit & Notiz
-│   │   └── Offer.swift              # Aktionsangebote inkl. Rabatt- & Ablaufberechnung
-│   └── Features/
-│       ├── Auth/                    # Passwortloser E-Mail-OTP-Login (AuthView & AuthViewModel)
-│       ├── Lists/                   # Listenübersicht, Detailansicht & Echtzeit-Sync
-│       └── Offers/                  # Angebots-Browser mit Händler-Filter & Suche
+│   ├── Core/        # GSA-Client, Listen-Speicher (lokal oder Supabase), KitchenStore, Import, Erinnerungen, Theme
+│   ├── Models/      # Listen, Artikel, Arten, Preise, Rezepte
+│   ├── Features/    # Lists, Recipes, MealPlan, Offers, Scan, Settings, Auth, Shared
+│   └── Fonts/       # Geist (OFL)
 ├── Config/
 │   └── Supabase.xcconfig.example    # Vorlage für Build-Konfiguration (URL & Anon-Key)
 └── supabase/migrations/
     ├── 0001_init.sql                # Basis-Schema (shopping_lists, list_items) & RLS
     ├── 0002_fix_rls_and_item_price.sql
     ├── 0003_offers.sql              # Angebots-Tabelle, Indizes & Demo-Datensätze
-    └── 0004_harden_rls_and_offer_matching.sql  # RLS-Härtung & Angebots-Matching
+    ├── 0004_harden_rls_and_offer_matching.sql  # RLS-Härtung, nötig vor dem Teilen
+    └── 0005_sharing_and_item_details.sql       # Einladungen, Markt, Art und Produkt je Artikel
 ```
 
 ---
@@ -63,7 +62,7 @@ Spiele die SQL-Migrationen der Reihe nach über die Supabase CLI oder den SQL-Ed
 supabase db push
 ```
 
-*(Alternativ `supabase/migrations/0001_init.sql` bis `0004_harden_rls_and_offer_matching.sql` im Supabase SQL-Editor ausführen.)*
+*(Alternativ `supabase/migrations/0001_init.sql` bis `0005_sharing_and_item_details.sql` im Supabase SQL-Editor ausführen.)*
 
 ### 2. Xcode-Konfiguration anlegen
 
@@ -80,7 +79,7 @@ SUPABASE_ANON_KEY = your-anon-public-key
 
 ### 3. Build & Ausführung
 
-Öffne `PriceWatch.xcodeproj` in Xcode (ab iOS 17) oder kompiliere das Projekt über die Kommandozeile:
+Öffne `PriceWatch.xcodeproj` in Xcode (ab iOS 18) oder kompiliere das Projekt über die Kommandozeile:
 
 ```bash
 xcodebuild -project PriceWatch.xcodeproj -scheme PriceWatch \

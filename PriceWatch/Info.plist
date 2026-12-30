@@ -7,7 +7,11 @@
 		<string>de.nbross.pricewatch.dealcheck</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<string>de</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>de</string>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -38,6 +42,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Mit der Kamera liest PriceWatch den Strichcode eines Produkts.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>PriceWatch erinnert dich an deine Einkaufsliste, wenn du an einem Markt ankommst.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>PriceWatch nutzt Face ID zum schnellen Entsperren deiner Pocket-ID-Sitzung.</string>
 	<key>SUPABASE_URL</key>
