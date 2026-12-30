@@ -136,15 +136,10 @@ final class DealNotificationManager: ObservableObject {
         guard !openItems.isEmpty else { return true }
 
         do {
-            let response = try await GSAClient.shared.matchShoppingItems(
-                openItems,
-                zip: settings.normalizedZip,
-                radiusKm: settings.radiusKm,
-                chains: settings.preferredChains
-            )
+            let matches = try await GSAClient.shared.match(openItems, region: settings.region)
             _ = await evaluateAndNotify(
                 items: openItems,
-                matches: response.matches,
+                matches: matches,
                 minDiscountPercent: settings.alertMinDiscount
             )
             return true
@@ -170,68 +165,33 @@ final class DealNotificationManager: ObservableObject {
     /// records history, and posts local iOS notifications for new deals or price drops.
     func evaluateAndNotify(
         items: [ListItem],
-        matches: [GSAShoppingItemMatch],
+        matches: [ItemMatch],
         minDiscountPercent: Int
     ) async -> [DealAlertRecord] {
         let now = Date()
         lastCheckedAt = now
         UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Keys.lastCheckTimestamp)
 
-        let itemLookup = Dictionary(uniqueKeysWithValues: items.map { ($0.id.uuidString, $0) })
+        let itemLookup = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen = loadNotifiedFingerprints(pruningBefore: now.addingTimeInterval(-14 * 86400))
         var newAlerts: [DealAlertRecord] = []
 
         for match in matches {
-            guard let fingerprint = match.dealFingerprint, seen[fingerprint] == nil else { continue }
-            guard let item = itemLookup[match.itemId], !item.isChecked else { continue }
+            guard let item = itemLookup[match.itemId], !item.isChecked, seen[match.fingerprint] == nil else { continue }
+            let belowTarget = item.priceCents.map { match.priceCents < $0 } ?? false
+            let goodOffer = match.isOffer && (match.discountPercent ?? 0) >= minDiscountPercent
+            guard goodOffer || belowTarget else { continue }
 
-            if let offer = match.bestOffer, let price = offer.bestPriceCents {
-                let discountInt = offer.discountPercent.map { Int($0.rounded()) }
-                let meetsDiscount = minDiscountPercent <= 0
-                    || (discountInt ?? 0) >= minDiscountPercent
-                    || match.isCheaperThanTarget
-                guard meetsDiscount else { continue }
-
-                var reasonParts: [String] = []
-                if let d = discountInt, d > 0 { reasonParts.append("−\(d)%") }
-                if let km = offer.location?.badgeText { reasonParts.append(km) }
-                if match.isCheaperThanTarget, let saved = item.priceCents, saved > price {
-                    reasonParts.append("unter deinem Preis (\(euroString(cents: saved)))")
-                }
-                let reason = reasonParts.isEmpty ? "Aktuelles Angebot" : reasonParts.joined(separator: " · ")
-
-                newAlerts.append(DealAlertRecord(
-                    id: UUID(),
-                    itemName: item.name,
-                    retailer: offer.chainName,
-                    priceCents: price,
-                    discountPercent: discountInt,
-                    reason: reason,
-                    fingerprint: fingerprint,
-                    createdAt: now
-                ))
-                seen[fingerprint] = now.timeIntervalSince1970
-            } else if match.isCheaperThanTarget,
-                      let listing = match.cheapestListing,
-                      let price = listing.price?.priceCents {
-                let reason: String
-                if let saved = item.priceCents {
-                    reason = "Günstiger als \(euroString(cents: saved))"
-                } else {
-                    reason = "Preis gesunken"
-                }
-                newAlerts.append(DealAlertRecord(
-                    id: UUID(),
-                    itemName: item.name,
-                    retailer: listing.chainName,
-                    priceCents: price,
-                    discountPercent: nil,
-                    reason: reason,
-                    fingerprint: fingerprint,
-                    createdAt: now
-                ))
-                seen[fingerprint] = now.timeIntervalSince1970
-            }
+            var reason: [String] = []
+            if let percent = match.discountPercent { reason.append("−\(percent) %") }
+            if belowTarget, let target = item.priceCents { reason.append("unter deinem Preis von \(euroString(cents: target))") }
+            if let validTo = match.validTo { reason.append("bis \(germanDateString(sqlDate: validTo))") }
+            newAlerts.append(DealAlertRecord(
+                id: UUID(), itemName: item.name, retailer: match.chainName, priceCents: match.priceCents,
+                discountPercent: match.discountPercent, reason: reason.isEmpty ? "Im Angebot" : reason.joined(separator: ", "),
+                fingerprint: match.fingerprint, createdAt: now
+            ))
+            seen[match.fingerprint] = now.timeIntervalSince1970
         }
 
         guard !newAlerts.isEmpty else { return [] }

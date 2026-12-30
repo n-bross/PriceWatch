@@ -2,501 +2,317 @@
 //  ListDetailView.swift
 //  PriceWatch
 //
-//  Shopping list detail with quick-add bar, live GSA offer matching per item,
-//  multi-retailer deal comparison sheet, and savings footer.
+//  One shopping list: total and savings, quick adding with suggestions, filters by
+//  shop and kind, and the finished items.
 //
 
 import SwiftUI
 
+enum ListGrouping: String, CaseIterable, Identifiable {
+    case category = "Nach Art"
+    case shop = "Nach Markt"
+    case none = "Eigene Reihenfolge"
+
+    var id: String { rawValue }
+}
+
 struct ListDetailView: View {
-    let list: ShoppingList
+    let listId: UUID
 
     @ObservedObject var repo = ShoppingListRepository.shared
-    @State private var newItemName = ""
-    @State private var editingItem: ListItem?
-    @State private var dealsItem: ListItem?
-    @FocusState private var addFieldFocused: Bool
+    @ObservedObject var kitchen = KitchenStore.shared
+    @AppStorage("pw.list_grouping") private var grouping: ListGrouping = .category
+    @AppStorage("pw.show_checked") private var showsChecked = true
 
-    private var accentColor: Color { Color(listSlug: list.color) }
-    private var openItems: [ListItem] { repo.openItems(for: list.id) }
-    private var checkedItems: [ListItem] { repo.checkedItems(for: list.id) }
+    @State private var text = ""
+    @State private var shopFilter: String?
+    @State private var categoryFilter: GroceryCategory?
+    @State private var onlyOffers = false
+    @State private var opened: ListItem?
+    @State private var isPicking = false
+    @State private var isScanning = false
+    @State private var isSharing = false
+    @State private var isReminding = false
+    @FocusState private var isTyping: Bool
 
-    private var openTotalCents: Int {
-        openItems.compactMap { item -> Int? in
-            if let match = repo.match(for: item), match.isCheaperThanTarget, let better = match.headlinePriceCents {
-                return better
-            }
-            return item.priceCents ?? repo.match(for: item)?.headlinePriceCents
-        }.reduce(0, +)
+    private var list: ShoppingList? { repo.lists.first { $0.id == listId } }
+    private var open: [ListItem] { repo.openItems(for: listId) }
+    private var checked: [ListItem] { repo.checkedItems(for: listId).sorted { ($0.checkedAt ?? .distantPast) > ($1.checkedAt ?? .distantPast) } }
+
+    private var shown: [ListItem] {
+        open.filter { item in
+            (shopFilter == nil || repo.shop(of: item)?.slug == shopFilter)
+                && (categoryFilter == nil || repo.category(of: item) == categoryFilter)
+                && (!onlyOffers || repo.match(for: item)?.isOffer == true)
+        }
     }
 
-    private var listDealsCount: Int { repo.dealCount(for: list.id) }
-
-    private var listSavingsCents: Int {
-        openItems.compactMap { repo.match(for: $0)?.savingsCents }.reduce(0, +)
-    }
+    private var isFiltered: Bool { shopFilter != nil || categoryFilter != nil || onlyOffers }
 
     var body: some View {
-        VStack(spacing: 0) {
-            addBar
+        List {
+            Section {
+                ScreenHeader(title: list?.name ?? "Liste")
+                if !open.isEmpty { totalTile }
+                if open.count > 1 || isFiltered { filters }
+            }
+            .plainRow()
 
-            List {
-                if openItems.isEmpty && checkedItems.isEmpty {
-                    ContentUnavailableView(
-                        "Noch keine Artikel",
-                        systemImage: list.icon,
-                        description: Text("Füge oben deinen ersten Artikel hinzu — Angebote aus GSA werden automatisch erkannt.")
-                    )
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+            if open.isEmpty && checked.isEmpty {
+                EmptyHint(symbol: "basket", title: "Noch nichts drauf", text: "Tippe unten, was du brauchst. „2 l Milch“ versteht die Liste auch.")
+                    .plainRow()
+            } else if shown.isEmpty && isFiltered {
+                VStack(spacing: 0) {
+                    EmptyHint(symbol: "line.3.horizontal.decrease", title: "Nichts gefunden", text: "Kein offener Artikel passt zu dieser Auswahl.")
+                    Button("Alle zeigen", action: resetFilters).buttonStyle(.soft)
                 }
+                .plainRow()
+            }
 
-                if !openItems.isEmpty {
-                    Section {
-                        ForEach(openItems) { item in
-                            row(for: item)
-                        }
-                    } header: {
-                        HStack {
-                            Text("Zu kaufen (\(openItems.count))")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if repo.isRefreshingDeals {
-                                HStack(spacing: 5) {
-                                    ProgressView().controlSize(.mini)
-                                    Text("Prüfe GSA …")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .textCase(nil)
-                    }
-                }
-
-                if !checkedItems.isEmpty {
-                    Section {
-                        ForEach(checkedItems) { item in
-                            row(for: item)
-                        }
-                    } header: {
-                        HStack {
-                            Text("Erledigt (\(checkedItems.count))")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Leeren") {
-                                Task { await repo.clearCheckedItems(in: list.id) }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.pwDeal)
-                        }
-                        .textCase(nil)
-                    }
+            ForEach(groups, id: \.title) { group in
+                Section {
+                    ForEach(group.items) { row($0) }
+                } header: {
+                    if !group.title.isEmpty { groupHeader(group.title, cents: repo.totalCost(of: group.items)) }
                 }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .safeAreaInset(edge: .bottom) { totalBar }
+
+            if !checked.isEmpty {
+                Section {
+                    if showsChecked { ForEach(checked) { row($0) } }
+                } header: {
+                    HStack {
+                        Button { withAnimation { showsChecked.toggle() } } label: {
+                            HStack(spacing: 6) {
+                                Text("Erledigt, \(checked.count)").font(.pw(17, .semibold))
+                                Image(systemName: "chevron.down").font(.system(size: 12, weight: .bold)).rotationEffect(.degrees(showsChecked ? 0 : -90))
+                            }
+                            .foregroundStyle(Color.pwInk)
+                            .frame(minHeight: 40)
+                        }
+                        .accessibilityValue(showsChecked ? "sichtbar" : "ausgeblendet")
+                        Spacer()
+                        Button("Entfernen") { Task { await repo.clearCheckedItems(in: listId) } }
+                            .font(.pw(15, .medium)).foregroundStyle(Color.pwMuted).frame(minHeight: 40)
+                    }
+                    .textCase(nil)
+                }
+            }
         }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(6)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(Color.pwCanvas)
-        .navigationTitle(list.name)
-        .navigationBarTitleDisplayMode(.large)
-        .tint(accentColor)
+        .safeAreaInset(edge: .bottom, spacing: 0) { addArea }
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await repo.refreshDeals(for: openItems, notifyNewDeals: true) }
-                } label: {
-                    Image(systemName: "tag")
-                }
-                .accessibilityLabel("GSA-Angebote aktualisieren")
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if repo.isRefreshingDeals { ProgressView().accessibilityLabel("Preise werden geladen") }
+                Button("Teilen", systemImage: "square.and.arrow.up") { isSharing = true }
+                Button("An Markt erinnern", systemImage: "location") { isReminding = true }
             }
+        }
+        .refreshable {
+            await repo.loadItems(for: listId, triggerDealRefresh: false)
+            await repo.refreshDeals(for: open, notifyNewDeals: false, fresh: true)
         }
         .task {
-            repo.observeItems(for: list.id)
-            await repo.loadItems(for: list.id, triggerDealRefresh: true)
+            repo.observeItems(for: listId)
+            await repo.loadItems(for: listId, triggerDealRefresh: true)
         }
-        .onDisappear {
-            repo.stopObservingItems(for: list.id)
-        }
-        .sheet(item: $editingItem) { item in
-            ItemEditSheet(item: item, accentColor: accentColor) { name, quantity, unit, priceCents in
-                try await repo.updateItem(item, name: name, quantity: quantity, unit: unit, priceCents: priceCents)
-            }
-            .presentationDetents([.medium])
-        }
-        .sheet(item: $dealsItem) { item in
-            if let match = repo.match(for: item) {
-                ItemDealsSheet(item: item, match: match) { selectedPrice in
-                    try? await repo.updateItem(
-                        item,
-                        name: item.name,
-                        quantity: item.quantity,
-                        unit: item.unit,
-                        priceCents: selectedPrice
-                    )
+        .onDisappear { repo.stopObservingItems(for: listId) }
+        .sheet(item: $opened) { ItemDetailSheet(item: $0) }
+        .sheet(isPresented: $isPicking) { QuickItemsSheet(listId: listId) }
+        .sheet(isPresented: $isScanning) { ScanSheet(listId: listId) }
+        .sheet(isPresented: $isSharing) { if let list { ShareListSheet(list: list) } }
+        .sheet(isPresented: $isReminding) { if let list { RemindersSheet(list: list) } }
+    }
+
+    // MARK: - Total
+
+    private var totalTile: some View {
+        let savings = repo.totalSavings(of: shown), unknown = shown.filter { repo.cost(of: $0) == nil }.count
+        return AmbientTile(key: listId.uuidString, ambient: .list(list?.color ?? ""), center: UnitPoint(x: 0.85, y: 0.1)) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(isFiltered ? "Diese Auswahl kostet etwa" : "Der Einkauf kostet etwa").font(.pw(15)).opacity(0.85)
+                PriceText(cents: repo.totalCost(of: shown), size: 54)
+                if savings > 0 {
+                    Text("\(euroString(cents: savings)) gespart durch Angebote").font(.pw(16, .semibold)).monospacedDigit()
+                }
+                if repo.dealsUnavailable {
+                    Text("GSA ist gerade nicht erreichbar.").font(.pw(14)).opacity(0.85)
+                } else if unknown > 0 && !repo.isRefreshingDeals {
+                    Text(unknown == 1 ? "Für 1 Artikel ist kein Preis bekannt." : "Für \(unknown) Artikel ist kein Preis bekannt.").font(.pw(14)).opacity(0.85)
                 }
             }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .combine)
     }
 
-    private func row(for item: ListItem) -> some View {
-        ItemRowView(
-            item: item,
-            accentColor: accentColor,
-            match: repo.match(for: item),
-            onToggle: { Task { await repo.toggleChecked(item) } },
-            onEdit: { editingItem = item },
-            onTapDeals: { dealsItem = item }
-        )
-        .listRowBackground(Color.pwSurface)
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button(role: .destructive) {
-                Task { await repo.deleteItem(item) }
-            } label: {
-                Label("Löschen", systemImage: "trash")
-            }
-        }
-    }
+    // MARK: - Filters
 
-    private var addBar: some View {
-        HStack(spacing: 10) {
+    private var filters: some View {
+        let shops = Dictionary(grouping: open.compactMap(repo.shop), by: \.slug).compactMap { slug, all in all.first.map { (slug: slug, name: $0.name, count: all.count) } }
+            .sorted { ($0.count, $1.name) > ($1.count, $0.name) }
+        let kinds = GroceryCategory.allCases.filter { kind in open.contains { repo.category(of: $0) == kind } }
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                Image(systemName: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                TextField("Artikel hinzufügen …", text: $newItemName)
-                    .focused($addFieldFocused)
-                    .textFieldStyle(.plain)
-                    .submitLabel(.done)
-                    .onSubmit(addCurrentItem)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(Color.pwSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.pwBorder))
-
-            if !newItemName.trimmingCharacters(in: .whitespaces).isEmpty {
-                Button(action: addCurrentItem) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(accentColor)
+                Menu {
+                    Picker("Markt", selection: $shopFilter) {
+                        Text("Alle Märkte").tag(String?.none)
+                        ForEach(shops, id: \.slug) { Text("\($0.name) (\($0.count))").tag(Optional($0.slug)) }
+                    }
+                } label: {
+                    PillLabel(text: shops.first { $0.slug == shopFilter }?.name ?? shopFilter.map(ChainBrand.name) ?? "Alle Märkte", isOn: shopFilter != nil, isMenu: true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Artikel hinzufügen")
+                Menu {
+                    Picker("Art", selection: $categoryFilter) {
+                        Text("Alle Arten").tag(GroceryCategory?.none)
+                        ForEach(kinds) { Label($0.title, systemImage: $0.symbol).tag(Optional($0)) }
+                    }
+                } label: { PillLabel(text: categoryFilter?.title ?? "Alle Arten", isOn: categoryFilter != nil, isMenu: true) }
+                Button { onlyOffers.toggle() } label: { PillLabel(text: "Nur Angebote", isOn: onlyOffers) }
+                    .accessibilityAddTraits(onlyOffers ? .isSelected : [])
+                Menu {
+                    Picker("Sortierung", selection: $grouping) { ForEach(ListGrouping.allCases) { Text($0.rawValue).tag($0) } }
+                } label: { PillLabel(text: grouping.rawValue, symbol: "arrow.up.arrow.down") }
             }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.pwCanvas.opacity(0.96))
+        .padding(.horizontal, -16)
     }
 
-    private var totalBar: some View {
-        HStack(spacing: 12) {
-            if listDealsCount > 0 {
-                HStack(spacing: 5) {
-                    Image(systemName: "tag.fill")
-                        .font(.caption2)
-                    Text(listSavingsCents > 0
-                         ? "\(listDealsCount) Angebote · −\(euroString(cents: listSavingsCents))"
-                         : "\(listDealsCount) Angebote gefunden")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                }
-                .foregroundStyle(Color.pwDeal)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.pwDealTint, in: Capsule())
-            }
+    private func resetFilters() {
+        shopFilter = nil
+        categoryFilter = nil
+        onlyOffers = false
+    }
 
+    // MARK: - Rows
+
+    private var groups: [(title: String, items: [ListItem])] {
+        guard !shown.isEmpty else { return [] }
+        switch grouping {
+        case .none:
+            return [("", shown)]
+        case .category:
+            return GroceryCategory.allCases.compactMap { kind in
+                let items = shown.filter { repo.category(of: $0) == kind }
+                return items.isEmpty ? nil : (kind.title, items)
+            }
+        case .shop:
+            let byShop = Dictionary(grouping: shown) { repo.shop(of: $0)?.name ?? "Ohne Markt" }
+            return byShop.map { (title: $0.key, items: $0.value) }.sorted { a, b in
+                if (a.title == "Ohne Markt") != (b.title == "Ohne Markt") { return b.title == "Ohne Markt" }
+                return (a.items.count, b.title) > (b.items.count, a.title)
+            }
+        }
+    }
+
+    private func groupHeader(_ title: String, cents: Int) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.pw(17, .semibold)).foregroundStyle(Color.pwInk)
             Spacer()
-
-            VStack(alignment: .trailing, spacing: 1) {
-                Text("Geschätzt")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(euroString(cents: openTotalCents))
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-            }
+            if cents > 0 { Text(euroString(cents: cents)).font(.pw(15)).monospacedDigit().foregroundStyle(Color.pwMuted) }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) {
-            Divider().overlay(Color.pwBorder)
-        }
+        .textCase(nil)
+        .padding(.vertical, 2)
     }
 
-    private func addCurrentItem() {
-        let name = newItemName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        newItemName = ""
-        addFieldFocused = true
+    private func row(_ item: ListItem) -> some View {
+        ItemRowView(item: item, onToggle: { Task { await repo.toggleChecked(item) } }, onOpen: { opened = item })
+            .listRowBackground(Color.pwSurface)
+            .listRowInsets(EdgeInsets(top: 3, leading: 10, bottom: 3, trailing: 16))
+            .listRowSeparatorTint(Color.pwLine)
+            .swipeActions(edge: .trailing) {
+                Button("Löschen", systemImage: "trash", role: .destructive) { Task { await repo.deleteItem(item) } }
+            }
+            .swipeActions(edge: .leading) {
+                Button(kitchen.isFavorite(item.name) ? "Kein Favorit" : "Favorit", systemImage: kitchen.isFavorite(item.name) ? "star.slash" : "star") {
+                    kitchen.toggleFavorite(ItemDraft(item))
+                }
+                .tint(.orange)
+            }
+    }
+
+    // MARK: - Adding
+
+    private var addArea: some View {
+        VStack(spacing: 8) {
+            UndoBar()
+            if isTyping && !suggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(suggestions) { item in
+                            Button { add(item.draft) } label: { PillLabel(text: item.draft.name, symbol: item.isFavorite ? "star.fill" : "clock") }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            HStack(spacing: 4) {
+                Button { isPicking = true } label: { Image(systemName: "star").frame(width: 44, height: 50) }
+                    .accessibilityLabel("Favoriten und zuletzt benutzt")
+                TextField("Hinzufügen", text: $text)
+                    .font(.pw(17))
+                    .focused($isTyping)
+                    .submitLabel(.done)
+                    .onSubmit(addTyped)
+                if text.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button { isScanning = true } label: { Image(systemName: "barcode.viewfinder").frame(width: 44, height: 50) }
+                        .accessibilityLabel("Barcode scannen")
+                } else {
+                    Button(action: addTyped) {
+                        Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)).foregroundStyle(Color.pwOnAccent)
+                            .frame(width: 38, height: 38).background(.tint, in: Circle())
+                    }
+                    .accessibilityLabel("Auf die Liste")
+                }
+            }
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(Color.pwInk)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 54)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.pwInk.opacity(0.1), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+            .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var suggestions: [QuickItem] {
+        let onList = Set(open.map { QuickItem.key($0.name) })
+        let known = text.trimmingCharacters(in: .whitespaces).isEmpty ? kitchen.recents : kitchen.suggestions(for: text)
+        return Array(known.filter { !onList.contains($0.id) }.prefix(12))
+    }
+
+    private func addTyped() {
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        text = ""
+        isTyping = true
         Task {
-            let added = await repo.addItem(to: list.id, name: name)
-            if !added && newItemName.isEmpty {
-                newItemName = name
-            }
+            let added = await repo.add(ItemDraft(typed: typed), to: listId)
+            if !added && text.isEmpty { text = typed }
         }
+    }
+
+    private func add(_ draft: ItemDraft) {
+        text = ""
+        Task { await repo.add(draft, to: listId) }
     }
 }
 
-// MARK: - Item Deals Comparison Sheet
-
-struct ItemDealsSheet: View {
-    let item: ListItem
-    let match: GSAShoppingItemMatch
-    let onAdoptPrice: (Int) async -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if !match.offers.isEmpty {
-                    Section("Aktuelle GSA-Angebote") {
-                        ForEach(match.offers) { offer in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(alignment: .top, spacing: 12) {
-                                    OfferThumbnail(urlString: offer.imageUrl, size: 52)
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            ChainBadge(slug: offer.chain, name: offer.chainName)
-                                            if let km = offer.location?.badgeText {
-                                                Text(km)
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            if let pct = offer.formattedDiscount {
-                                                Text(pct)
-                                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                                    .foregroundStyle(Color.pwDeal)
-                                            }
-                                        }
-
-                                        Text(offer.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .lineLimit(2)
-
-                                        HStack(spacing: 6) {
-                                            if let unit = offer.unitPriceLabel {
-                                                Text(unit)
-                                            }
-                                            if let valid = offer.validityLabel {
-                                                Text("· \(valid)")
-                                            }
-                                        }
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    }
-
-                                    Spacer()
-
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        if let p = offer.priceCents {
-                                            Text(euroString(cents: p))
-                                                .font(.headline.weight(.bold).monospacedDigit())
-                                                .foregroundStyle(Color.pwDeal)
-                                        }
-                                        if let reg = offer.regularPriceCents {
-                                            Text(euroString(cents: reg))
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                                .strikethrough()
-                                        }
-                                    }
-                                }
-
-                                if let appCents = offer.appPriceCents {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "iphone.gen3")
-                                            .font(.caption2)
-                                        Text("Mit App: \(euroString(cents: appCents))\(offer.conditions.map { " — \($0)" } ?? "")")
-                                            .font(.caption.weight(.medium))
-                                    }
-                                    .foregroundStyle(Color.pwAmber)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.pwAmberTint, in: RoundedRectangle(cornerRadius: 8))
-                                }
-
-                                HStack(spacing: 10) {
-                                    if let best = offer.bestPriceCents {
-                                        Button {
-                                            Task {
-                                                await onAdoptPrice(best)
-                                                dismiss()
-                                            }
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                Text("Preis übernehmen")
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Color.pwEmerald)
-                                        .controlSize(.small)
-                                    }
-
-                                    if let mapsStr = offer.location?.store?.mapsUrl, let mapsURL = URL(string: mapsStr) {
-                                        Link(destination: mapsURL) {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: "map")
-                                                Text("Route")
-                                            }
-                                            .font(.caption.weight(.medium))
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
-                }
-
-                if let listing = match.cheapestListing, let price = listing.price {
-                    Section("Günstigster Regalpreis (GSA)") {
-                        HStack(spacing: 12) {
-                            OfferThumbnail(urlString: listing.imageUrl, size: 46)
-                            VStack(alignment: .leading, spacing: 3) {
-                                ChainBadge(slug: listing.chain, name: listing.chainName)
-                                Text(listing.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(2)
-                                if let up = price.unitPrice?.formatted {
-                                    Text(up)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Text(euroString(cents: price.priceCents))
-                                    .font(.headline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(Color.pwEmerald)
-                                Button("Übernehmen") {
-                                    Task {
-                                        await onAdoptPrice(price.priceCents)
-                                        dismiss()
-                                    }
-                                }
-                                .font(.caption2.weight(.semibold))
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-            .navigationTitle(item.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .scrollContentBackground(.hidden)
-            .background(Color.pwCanvas)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Fertig") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationBackground(Color.pwCanvas)
-    }
-}
-
-// MARK: - Edit Item Sheet
-
-struct ItemEditSheet: View {
-    let item: ListItem
-    let accentColor: Color
-    let onSave: (String, Double?, String?, Int?) async throws -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var quantity: Double?
-    @State private var unit: String
-    @State private var priceEuros: Double?
-    @State private var isSaving = false
-    @State private var errorMessage: String?
-
-    init(item: ListItem, accentColor: Color, onSave: @escaping (String, Double?, String?, Int?) async throws -> Void) {
-        self.item = item
-        self.accentColor = accentColor
-        self.onSave = onSave
-        _name = State(initialValue: item.name)
-        _quantity = State(initialValue: item.quantity)
-        _unit = State(initialValue: item.unit ?? "")
-        _priceEuros = State(initialValue: item.priceCents.map { Double($0) / 100 })
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Artikel") {
-                    TextField("Name", text: $name)
-                }
-                Section {
-                    TextField("Menge", value: $quantity, format: .number)
-                        .keyboardType(.decimalPad)
-                    TextField("Einheit (z. B. kg, Stück)", text: $unit)
-                    TextField("Ziel- / Referenzpreis in €", value: $priceEuros, format: .number)
-                        .keyboardType(.decimalPad)
-                } header: {
-                    Text("Details & Preisalarm")
-                } footer: {
-                    if let errorMessage {
-                        Text(errorMessage).foregroundStyle(Color.pwDeal)
-                    } else {
-                        Text("Wenn GSA diesen Artikel günstiger als deinen Zielpreis oder im Angebot findet, wirst du automatisch benachrichtigt.")
-                    }
-                }
-            }
-            .navigationTitle("Artikel bearbeiten")
-            .navigationBarTitleDisplayMode(.inline)
-            .tint(accentColor)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Abbrechen") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Sichern") {
-                        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let trimmedUnit = unit.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmedName.isEmpty, !isSaving else { return }
-                        var priceCents: Int?
-                        if let priceEuros {
-                            guard let validCents = cents(fromEuros: priceEuros) else {
-                                errorMessage = "Bitte einen gültigen Preis zwischen 0 und \(euroString(cents: maxPriceCents)) eingeben."
-                                return
-                            }
-                            priceCents = validCents
-                        }
-                        isSaving = true
-                        errorMessage = nil
-                        Task {
-                            defer { isSaving = false }
-                            do {
-                                try await onSave(
-                                    trimmedName,
-                                    quantity,
-                                    trimmedUnit.isEmpty ? nil : trimmedUnit,
-                                    priceCents
-                                )
-                                dismiss()
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(isSaving)
-                }
-            }
-        }
+private extension View {
+    func plainRow() -> some View {
+        self.listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
     }
 }

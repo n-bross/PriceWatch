@@ -2,251 +2,188 @@
 //  ListsView.swift
 //  PriceWatch
 //
-//  Shopping lists overview with live GSA deal counts, savings summary,
-//  and hybrid Supabase/local storage indicator.
+//  Opens straight into the main list. One step back are all lists as colour tiles,
+//  with what offers have saved so far.
 //
 
 import SwiftUI
 
 struct ListsView: View {
     @ObservedObject var repo = ShoppingListRepository.shared
-    @ObservedObject var gsaSettings = GSASettingsStore.shared
+    @ObservedObject var kitchen = KitchenStore.shared
 
+    /// The user went back from the open list to the overview.
+    @State private var showsAll = false
     @State private var isAddingList = false
-    @State private var editingList: ShoppingList?
+    @State private var isJoining = false
+    @State private var isShowingSettings = false
+    @State private var editing: ShoppingList?
+    @State private var sharing: ShoppingList?
+    @State private var deleting: ShoppingList?
+
+    /// The open list follows the active one, also when signing in swaps all lists.
+    private var path: Binding<[UUID]> {
+        Binding(get: { showsAll ? [] : repo.activeList.map { [$0.id] } ?? [] }, set: { showsAll = $0.isEmpty })
+    }
+
+    private func open(_ list: ShoppingList) {
+        repo.selectList(list)
+        showsAll = false
+    }
+
+    private func create(name: String, color: String, icon: String) async throws {
+        if let list = try await repo.createList(name: name, color: color, icon: icon) { open(list) }
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: path) {
             ScrollView {
-                VStack(spacing: 18) {
-                    if !repo.lists.isEmpty {
-                        summaryBar
+                VStack(spacing: 14) {
+                    ScreenHeader(title: "Listen", subtitle: subtitle) {
+                        Menu {
+                            Button("Neue Liste", systemImage: "plus") { isAddingList = true }
+                            Button("Einladung annehmen", systemImage: "person.badge.plus") { isJoining = true }
+                        } label: { RoundIcon(symbol: "plus") }
+                            .accessibilityLabel("Liste hinzufügen")
+                        Button { isShowingSettings = true } label: { RoundIcon(symbol: "gearshape") }
+                            .accessibilityLabel("Einstellungen")
                     }
+                    HStack { LocationPill(); Spacer() }
+
+                    if !repo.waitingLocalLists.isEmpty { waitingCard }
 
                     if repo.lists.isEmpty {
-                        emptyState
-                    } else {
-                        VStack(spacing: 10) {
-                            ForEach(repo.lists) { list in
-                                NavigationLink(value: list) {
-                                    ListCardRow(
-                                        list: list,
-                                        openCount: repo.openItems(for: list.id).count,
-                                        dealCount: repo.dealCount(for: list.id)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button {
-                                        editingList = list
-                                    } label: {
-                                        Label("Bearbeiten", systemImage: "pencil")
-                                    }
-                                    if repo.isOwner(of: list) {
-                                        Button(role: .destructive) {
-                                            Task { await repo.deleteList(list) }
-                                        } label: {
-                                            Label("Löschen", systemImage: "trash")
-                                        }
-                                    }
-                                }
-                            }
+                        VStack(spacing: 0) {
+                            EmptyHint(symbol: "checklist", title: "Noch keine Liste", text: "Leg eine an und füge hinzu, was du brauchst. Preise und Angebote kommen von selbst dazu.")
+                            Button("Neue Liste") { isAddingList = true }.buttonStyle(.main)
                         }
+                        .card()
                     }
+                    ForEach(repo.lists) { list in
+                        Button { open(list) } label: { ListTile(list: list) }
+                            .buttonStyle(.tile)
+                            .contextMenu { menu(for: list) }
+                    }
+                    if kitchen.totalSavedCents > 0 { savedCard }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 28)
+                .padding(.bottom, 100)
             }
             .background(Color.pwCanvas)
+            .undoable()
+            .toolbar(.hidden, for: .navigationBar)
             .navigationTitle("Listen")
-            .navigationDestination(for: ShoppingList.self) { list in
-                ListDetailView(list: list)
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await repo.refreshAllDeals(notifyNewDeals: true) }
-                    } label: {
-                        if repo.isRefreshingDeals {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                    .accessibilityLabel("GSA-Angebote für alle Listen prüfen")
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        isAddingList = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .fontWeight(.semibold)
-                    }
-                    .accessibilityLabel("Neue Liste")
-                }
-            }
+            .navigationDestination(for: UUID.self) { ListDetailView(listId: $0).id($0) }
             .refreshable {
                 await repo.loadLists()
-                await repo.refreshAllDeals(notifyNewDeals: true)
+                await repo.refreshAllDeals(notifyNewDeals: true, fresh: true)
             }
+            .task(id: repo.lists.isEmpty && !repo.isLoadingLists) {
+                // Lists from before signing in come first: they may hold the main list already.
+                if !showsAll && repo.lists.isEmpty && !repo.isLoadingLists && repo.waitingLocalLists.isEmpty { await repo.ensurePrimaryList() }
+            }
+            .onChange(of: repo.waitingLocalLists.isEmpty) { _, isEmpty in if !isEmpty { showsAll = true } }
             .sheet(isPresented: $isAddingList) {
-                NewListSheet { name, color, icon in
-                    try await repo.createList(name: name, color: color, icon: icon)
-                }
-                .presentationDetents([.medium])
+                ListFormSheet(onSave: create)
             }
-            .sheet(item: $editingList) { list in
-                NewListSheet(existing: list) { name, color, icon in
-                    try await repo.updateList(list, name: name, color: color, icon: icon)
-                }
-                .presentationDetents([.medium])
+            .sheet(item: $editing) { list in
+                ListFormSheet(existing: list) { try await repo.updateList(list, name: $0, color: $1, icon: $2) }
             }
-            .alert(
-                "Fehler",
-                isPresented: Binding(
-                    get: { repo.errorMessage != nil },
-                    set: { if !$0 { repo.errorMessage = nil } }
-                )
-            ) {
+            .sheet(item: $sharing) { ShareListSheet(list: $0) }
+            .sheet(isPresented: $isJoining) { JoinListSheet() }
+            .sheet(isPresented: $isShowingSettings) { SettingsView() }
+            .confirmationDialog(
+                "„\(deleting?.name ?? "")“ löschen?",
+                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                titleVisibility: .visible, presenting: deleting
+            ) { list in
+                Button("Für alle löschen", role: .destructive) { Task { await repo.deleteList(list) } }
+            } message: { _ in
+                Text("Die Liste verschwindet auch bei allen, mit denen du sie teilst. Das lässt sich nicht rückgängig machen.")
+            }
+            .alert("Das hat nicht geklappt", isPresented: Binding(get: { repo.errorMessage != nil }, set: { if !$0 { repo.errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
-            } message: {
-                Text(repo.errorMessage ?? "")
+            } message: { Text(repo.errorMessage ?? "") }
+        }
+    }
+
+    private var subtitle: String {
+        let open = repo.allOpenItems
+        guard !open.isEmpty else { return "Alles erledigt" }
+        let deals = open.filter { repo.match(for: $0)?.isOffer == true }.count
+        return deals > 0 ? "\(open.count) offen, \(deals) davon im Angebot" : "\(open.count) offen"
+    }
+
+    @ViewBuilder
+    private func menu(for list: ShoppingList) -> some View {
+        Button("Teilen", systemImage: "square.and.arrow.up") { sharing = list }
+        Button("Bearbeiten", systemImage: "pencil") { editing = list }
+        if !repo.isOwner(of: list) {
+            Button("Liste verlassen", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { Task { await repo.leave(list) } }
+        } else {
+            Button("Löschen", systemImage: "trash", role: .destructive) {
+                // On the iPhone alone deleting can be undone; in the cloud it cannot.
+                if repo.storageMode.isCloud { deleting = list } else { Task { await repo.deleteList(list) } }
             }
         }
     }
 
-    private var summaryBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("\(repo.allOpenItems.count) offen")
-                        .font(.subheadline.weight(.semibold))
-                        .monospacedDigit()
-                    if repo.totalOpenDealsCount > 0 {
-                        Text("·")
-                            .foregroundStyle(.secondary)
-                        Text("\(repo.totalOpenDealsCount) im Angebot")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.pwDeal)
-                            .monospacedDigit()
-                    }
-                }
-                HStack(spacing: 6) {
-                    Image(systemName: repo.storageMode.isCloud ? "icloud.fill" : "internaldrive")
-                        .font(.caption2)
-                    Text("\(repo.storageMode.badgeLabel) · \(gsaSettings.locationSummary)")
-                        .font(.caption)
-                }
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+    private var waitingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Listen von diesem iPhone").font(.pw(17, .semibold))
+            Text("\(repo.waitingLocalLists.map(\.name).formatted()) \(repo.waitingLocalLists.count == 1 ? "ist" : "sind") noch nicht in deinem Konto.")
+                .font(.pw(15)).foregroundStyle(Color.pwMuted)
+            HStack {
+                Button("Übernehmen") { Task { await repo.uploadLocalLists() } }.buttonStyle(.main)
+                Button("Nicht nötig") { repo.skipLocalLists() }.buttonStyle(.soft)
             }
+        }
+        .card()
+    }
 
+    private var savedCard: some View {
+        let month = Calendar.current.dateInterval(of: .month, for: Date())?.start ?? Date()
+        return HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Mit Angeboten gespart").font(.pw(16, .semibold))
+                Text("Diesen Monat \(euroString(cents: kitchen.savedCents(since: month)))").font(.pw(14)).foregroundStyle(Color.pwMuted)
+            }
             Spacer()
-
-            if repo.totalEstimatedSavingsCents > 0 {
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text("−\(euroString(cents: repo.totalEstimatedSavingsCents))")
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(Color.pwEmerald)
-                    Text("Sparpotenzial")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            PriceText(cents: kitchen.totalSavedCents, size: 26).foregroundStyle(Color.pwDown)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .background(Color.pwSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.pwBorder))
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "checklist")
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(.secondary)
-            Text("Noch keine Einkaufsliste")
-                .font(.headline)
-            Text("Erstelle eine Liste — PriceWatch gleicht offene Artikel automatisch mit aktuellen GSA-Angeboten ab.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button {
-                isAddingList = true
-            } label: {
-                Text("Erste Liste erstellen")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(Color.pwEmerald, in: Capsule())
-            }
-            .padding(.top, 4)
-        }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 48)
-        .frame(maxWidth: .infinity)
-        .background(Color.pwSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.pwBorder))
+        .card()
+        .accessibilityElement(children: .combine)
     }
 }
 
-struct ListCardRow: View {
+struct ListTile: View {
     let list: ShoppingList
-    let openCount: Int
-    let dealCount: Int
+    @ObservedObject var repo = ShoppingListRepository.shared
 
     var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(listSlug: list.color))
-                    .frame(width: 44, height: 44)
-                Image(systemName: list.icon)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(list.name)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(openCount == 0 ? "Alles erledigt" : "\(openCount) Artikel offen")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
-            Spacer()
-
-            if dealCount > 0 {
-                HStack(spacing: 4) {
-                    Image(systemName: "tag.fill")
-                        .font(.system(size: 10, weight: .bold))
-                    Text("\(dealCount)")
-                        .font(.caption.weight(.bold).monospacedDigit())
+        let open = repo.openItems(for: list.id), deals = repo.dealCount(for: list.id), total = repo.totalCost(of: open)
+        AmbientTile(key: list.name, ambient: .list(list.color), center: UnitPoint(x: 0.85, y: 0.2)) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(list.name).font(.pw(22, .semibold, relativeTo: .title2)).tracking(-0.7).lineLimit(2).multilineTextAlignment(.leading)
+                        Text(open.isEmpty ? "Alles erledigt" : deals > 0 ? "\(open.count) offen, \(deals) im Angebot" : "\(open.count) offen")
+                            .font(.pw(14)).opacity(0.82)
+                    }
+                    Spacer()
+                    Image(systemName: list.icon).font(.system(size: 26, weight: .medium)).opacity(0.9)
                 }
-                .foregroundStyle(Color.pwDeal)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.pwDealTint, in: Capsule())
+                Spacer(minLength: 14)
+                if total > 0 { PriceText(cents: total, size: 40) }
             }
-
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            .padding(20)
+            .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color.pwSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.pwBorder))
+        .accessibilityElement(children: .combine)
     }
 }
 
-struct NewListSheet: View {
+struct ListFormSheet: View {
     let existing: ShoppingList?
     let onSave: (String, String, String) async throws -> Void
 
@@ -255,7 +192,8 @@ struct NewListSheet: View {
     @State private var color: String
     @State private var icon: String
     @State private var isSaving = false
-    @State private var errorMessage: String?
+    @State private var problem: String?
+    @FocusState private var nameFocused: Bool
 
     init(existing: ShoppingList? = nil, onSave: @escaping (String, String, String) async throws -> Void) {
         self.existing = existing
@@ -269,29 +207,18 @@ struct NewListSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Name der Liste", text: $name)
+                    TextField("Name", text: $name).focused($nameFocused)
                 } footer: {
-                    if let errorMessage {
-                        Text(errorMessage).foregroundStyle(Color.pwDeal)
-                    }
+                    if let problem { Text(problem).foregroundStyle(Color.pwUp) }
                 }
-
                 Section("Farbe") {
-                    HStack(spacing: 12) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 12) {
                         ForEach(ListStyleOptions.colorSlugs, id: \.self) { slug in
-                            Button {
-                                color = slug
-                            } label: {
-                                Circle()
-                                    .fill(Color(listSlug: slug))
-                                    .frame(width: 32, height: 32)
-                                    .overlay {
-                                        if slug == color {
-                                            Image(systemName: "checkmark")
-                                                .font(.caption.bold())
-                                                .foregroundStyle(.white)
-                                        }
-                                    }
+                            Button { color = slug } label: {
+                                AmbientBackground(ambient: .list(slug))
+                                    .frame(height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay { if slug == color { Image(systemName: "checkmark").font(.body.bold()).foregroundStyle(.white) } }
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(ListStyleOptions.colorName(for: slug))
@@ -299,21 +226,14 @@ struct NewListSheet: View {
                         }
                     }
                 }
-
                 Section("Symbol") {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 8), spacing: 12) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 12) {
                         ForEach(ListStyleOptions.icons, id: \.self) { symbol in
-                            Button {
-                                icon = symbol
-                            } label: {
-                                Image(systemName: symbol)
-                                    .font(.system(size: 18))
-                                    .frame(width: 34, height: 34)
-                                    .foregroundStyle(symbol == icon ? Color(listSlug: color) : .primary)
-                                    .background(
-                                        symbol == icon ? Color(listSlug: color).opacity(0.16) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    )
+                            Button { icon = symbol } label: {
+                                Image(systemName: symbol).font(.system(size: 20, weight: .medium))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .foregroundStyle(symbol == icon ? Color.pwCanvas : Color.pwInk)
+                                    .background(symbol == icon ? Color.pwInk : Color.pwFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(ListStyleOptions.iconName(for: symbol))
@@ -322,36 +242,28 @@ struct NewListSheet: View {
                     }
                 }
             }
+            .pwForm()
             .navigationTitle(existing == nil ? "Neue Liste" : "Liste bearbeiten")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Abbrechen") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(existing == nil ? "Erstellen" : "Sichern") {
-                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, !isSaving else { return }
-                        isSaving = true
-                        errorMessage = nil
-                        Task {
-                            defer { isSaving = false }
-                            do {
-                                try await onSave(trimmed, color, icon)
-                                dismiss()
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving)
+                    Button("Sichern", action: save).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
                 }
             }
+            .onAppear { nameFocused = existing == nil }
         }
     }
-}
 
-#Preview {
-    ListsView()
+    private func save() {
+        isSaving = true
+        problem = nil
+        Task {
+            defer { isSaving = false }
+            do {
+                try await onSave(name, color, icon)
+                dismiss()
+            } catch { problem = error.localizedDescription }
+        }
+    }
 }

@@ -55,10 +55,7 @@ final class PocketIDAuth: NSObject, ObservableObject {
     /// Starts the Pocket ID OIDC Passkey flow via ASWebAuthenticationSession.
     func signInWithPocketID() async {
         guard !isAuthenticating else { return }
-        guard let baseURL = GSASettingsStore.shared.resolvedBaseURL else {
-            errorMessage = GSAClientError.invalidBaseURL.localizedDescription
-            return
-        }
+        let baseURL = GSASettingsStore.loginBaseURL
 
         isAuthenticating = true
         errorMessage = nil
@@ -154,7 +151,7 @@ final class PocketIDAuth: NSObject, ObservableObject {
     func verifyStoredSession() async {
         guard let stored = session else { return }
         do {
-            let me = try await GSAClient.shared.fetchAuthMe(token: stored.token)
+            let me = try await GSAClient.shared.fetchAuthMe(token: stored.token, baseURL: GSASettingsStore.loginBaseURL)
             if me.loginEnabled && me.user == nil {
                 // Token expired or revoked in GSA — require fresh Pocket ID unlock.
                 clearSession()

@@ -29,6 +29,26 @@ enum ListStorageMode: Equatable {
     }
 }
 
+/// Something that can be undone for a few seconds.
+struct UndoAction: Identifiable {
+    static let seconds = 6
+
+    let id = UUID()
+    let message: String
+    let until = Date().addingTimeInterval(TimeInterval(seconds))
+    /// false for a mere notice.
+    var canRevert = true
+    let revert: @MainActor () async -> Void
+}
+
+struct ListPerson: Identifiable, Codable, Hashable {
+    let userId: UUID
+    let name: String
+    let role: String
+
+    var id: UUID { userId }
+}
+
 private struct LocalShoppingSnapshot: Codable {
     var lists: [ShoppingList]
     var itemsByList: [String: [ListItem]]
@@ -39,13 +59,24 @@ final class ShoppingListRepository: ObservableObject {
     static let shared = ShoppingListRepository()
 
     @Published private(set) var lists: [ShoppingList] = []
+    @Published private(set) var activeListId: UUID?
     @Published private(set) var itemsByList: [UUID: [ListItem]] = [:]
-    @Published private(set) var matchesByItemId: [UUID: GSAShoppingItemMatch] = [:]
+    @Published private(set) var matchesByItemId: [UUID: ItemMatch] = [:]
     @Published private(set) var storageMode: ListStorageMode = .local
-    @Published private(set) var isRefreshingDeals = false
+    @Published private var runningRefreshes = 0
+    var isRefreshingDeals: Bool { runningRefreshes > 0 }
+    @Published private(set) var isLoadingLists = false
+    @Published private(set) var isEnsuringPrimaryList = false
     @Published private(set) var lastDealCheckAt: Date?
     @Published var errorMessage: String?
+    /// The last change, as long as it can be taken back.
+    @Published private(set) var undo: UndoAction?
+    /// GSA could not be reached at the last check.
+    @Published private(set) var dealsUnavailable = false
 
+    nonisolated static let defaultListName = "Wocheneinkauf"
+
+    private var undoTimer: Task<Void, Never>?
     private var supabaseSession: Session?
     private var authTask: Task<Void, Never>?
     private var listsRealtimeTask: Task<Void, Never>?
@@ -54,9 +85,14 @@ final class ShoppingListRepository: ObservableObject {
 
     private static let localUserId = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private static let openItemsCacheKey = "pw.cached_open_items_v1"
+    private static let activeListIdKey = "pw.active_list_id_v1"
 
     private init() {
+        activeListId = UserDefaults.standard
+            .string(forKey: Self.activeListIdKey)
+            .flatMap(UUID.init(uuidString:))
         loadLocalSnapshot()
+        loadLastMatches()
     }
 
     // MARK: - Lifecycle
@@ -81,7 +117,12 @@ final class ShoppingListRepository: ObservableObject {
 
         if let session {
             storageMode = .supabase(email: session.user.email)
+            isLoadingLists = true
             await loadLists()
+            if lists.isEmpty && errorMessage == nil && waitingLocalLists.isEmpty {
+                _ = await ensurePrimaryList()
+            }
+            isLoadingLists = false
             startListsRealtime()
         } else {
             storageMode = .local
@@ -89,6 +130,61 @@ final class ShoppingListRepository: ObservableObject {
             persistOpenItemsForBackground()
         }
         await refreshAllDeals(notifyNewDeals: false)
+    }
+
+    var isSignedIn: Bool { supabaseSession != nil }
+
+    // MARK: - Active List Selection
+
+    /// Resolves the list to open directly in the Listen tab:
+    /// 1. Previously selected list (if it still exists)
+    /// 2. "Wocheneinkauf" (case-insensitive)
+    /// 3. First available list
+    nonisolated static func resolvePrimaryList(in lists: [ShoppingList], preferredId: UUID?) -> ShoppingList? {
+        if let preferredId, let match = lists.first(where: { $0.id == preferredId }) {
+            return match
+        }
+        if let weekly = lists.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(defaultListName) == .orderedSame
+        }) {
+            return weekly
+        }
+        return lists.first
+    }
+
+    var activeList: ShoppingList? {
+        Self.resolvePrimaryList(in: lists, preferredId: activeListId)
+    }
+
+    func selectList(_ list: ShoppingList) {
+        selectList(id: list.id)
+    }
+
+    func selectList(id: UUID) {
+        activeListId = id
+        UserDefaults.standard.set(id.uuidString, forKey: Self.activeListIdKey)
+    }
+
+    /// Returns the active list or auto-creates "Wocheneinkauf" if no list exists yet.
+    @discardableResult
+    func ensurePrimaryList() async -> ShoppingList? {
+        if let existing = activeList {
+            return existing
+        }
+        guard !isEnsuringPrimaryList else { return activeList }
+        isEnsuringPrimaryList = true
+        defer { isEnsuringPrimaryList = false }
+
+        do {
+            let created = try await createList(name: Self.defaultListName, color: "green", icon: "cart")
+            return created ?? activeList
+        } catch {
+            if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
+            return activeList
+        }
     }
 
     // MARK: - Computed Metrics
@@ -109,21 +205,40 @@ final class ShoppingListRepository: ObservableObject {
         items(for: listId).filter { $0.isChecked }
     }
 
-    func match(for item: ListItem) -> GSAShoppingItemMatch? {
+    func match(for item: ListItem) -> ItemMatch? {
         matchesByItemId[item.id]
     }
 
+    /// Kind of an item: picked by the user, recognised from the name, or taken from the matching product.
+    func category(of item: ListItem) -> GroceryCategory {
+        let own = item.groceryCategory
+        guard own == .sonstiges, item.category == nil, let slug = match(for: item)?.category else { return own }
+        return GroceryCategory(gsaSlug: slug)
+    }
+
+    /// Where the item is bought: the assigned shop, otherwise the cheapest one.
+    func shop(of item: ListItem) -> (slug: String, name: String)? {
+        if let store = item.store { return (store, ChainBrand.name(for: store)) }
+        return match(for: item).map { ($0.chain, $0.shopName) }
+    }
+
+    /// Expected cost: packages times current price, or times the user's own price if GSA has none.
+    func cost(of item: ListItem) -> Int? {
+        if let match = match(for: item) { return match.priceCents * match.packs(for: item) }
+        return item.priceCents.map { $0 * Units.packs(quantity: item.quantity, unit: item.unit, packTotal: nil, packUnit: nil) }
+    }
+
+    func savings(of item: ListItem) -> Int {
+        match(for: item).map { $0.savingsCents * $0.packs(for: item) } ?? 0
+    }
+
     func dealCount(for listId: UUID) -> Int {
-        openItems(for: listId).filter { matchesByItemId[$0.id]?.hasHighlightableDeal == true }.count
+        openItems(for: listId).filter { matchesByItemId[$0.id]?.isOffer == true }.count
     }
 
-    var totalOpenDealsCount: Int {
-        allOpenItems.filter { matchesByItemId[$0.id]?.hasHighlightableDeal == true }.count
-    }
+    func totalCost(of items: [ListItem]) -> Int { items.compactMap(cost).reduce(0, +) }
 
-    var totalEstimatedSavingsCents: Int {
-        allOpenItems.compactMap { matchesByItemId[$0.id]?.savingsCents }.reduce(0, +)
-    }
+    func totalSavings(of items: [ListItem]) -> Int { items.map(savings).reduce(0, +) }
 
     func isOwner(of list: ShoppingList) -> Bool {
         guard let session = supabaseSession else { return true }
@@ -137,6 +252,8 @@ final class ShoppingListRepository: ObservableObject {
             loadLocalSnapshot()
             return
         }
+        isLoadingLists = true
+        defer { isLoadingLists = false }
         do {
             let fetched: [ShoppingList] = try await supabase
                 .from("shopping_lists")
@@ -156,16 +273,17 @@ final class ShoppingListRepository: ObservableObject {
         }
     }
 
-    func createList(name: String, color: String, icon: String) async throws {
+    @discardableResult
+    func createList(name: String, color: String, icon: String) async throws -> ShoppingList? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
 
         if let session = supabaseSession {
-            try await supabase
-                .from("shopping_lists")
-                .insert(NewShoppingList(ownerId: session.user.id, name: trimmed, color: color, icon: icon))
-                .execute()
+            let new = NewShoppingList(ownerId: session.user.id, name: trimmed, color: color, icon: icon)
+            try await supabase.from("shopping_lists").insert(new).execute()
+            selectList(id: new.id)
             await loadLists()
+            return lists.first { $0.id == new.id }
         } else {
             let now = Date()
             let list = ShoppingList(
@@ -179,7 +297,9 @@ final class ShoppingListRepository: ObservableObject {
             )
             lists.append(list)
             itemsByList[list.id] = []
+            selectList(list)
             saveLocalSnapshot()
+            return list
         }
     }
 
@@ -232,10 +352,19 @@ final class ShoppingListRepository: ObservableObject {
                 errorMessage = error.localizedDescription
             }
         } else {
+            let items = itemsByList[list.id] ?? []
+            let index = lists.firstIndex { $0.id == list.id } ?? 0
             lists.removeAll { $0.id == list.id }
             itemsByList.removeValue(forKey: list.id)
             saveLocalSnapshot()
             persistOpenItemsForBackground()
+            offerUndo("Liste „\(list.name)“ gelöscht") { [weak self] in
+                guard let self else { return }
+                self.lists.insert(list, at: min(index, self.lists.count))
+                self.itemsByList[list.id] = items
+                self.saveLocalSnapshot()
+                self.persistOpenItemsForBackground()
+            }
         }
     }
 
@@ -305,215 +434,333 @@ final class ShoppingListRepository: ObservableObject {
         }
     }
 
+    /// Puts something on a list. The same open item is not added twice, its amount grows instead.
     @discardableResult
-    func addItem(
-        to listId: UUID,
-        name: String,
-        quantity: Double? = nil,
-        unit: String? = nil,
-        priceCents: Int? = nil
-    ) async -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-
-        let nextPos = ((itemsByList[listId] ?? []).map(\.position).max() ?? -1) + 1
-        if let session = supabaseSession {
-            do {
-                let newItem = NewListItem(
-                    listId: listId,
-                    name: trimmed,
-                    createdBy: session.user.id,
-                    quantity: quantity,
-                    unit: unit,
-                    priceCents: priceCents,
-                    position: nextPos
-                )
-                try await supabase.from("list_items").insert(newItem).execute()
-                await loadItems(for: listId, triggerDealRefresh: true)
-                return true
-            } catch {
-                errorMessage = error.localizedDescription
-                return false
-            }
-        } else {
-            let now = Date()
-            let item = ListItem(
-                id: UUID(),
-                listId: listId,
-                name: trimmed,
-                quantity: quantity,
-                unit: unit,
-                priceCents: priceCents,
-                isChecked: false,
-                position: nextPos,
-                createdBy: Self.localUserId,
-                createdAt: now,
-                updatedAt: now,
-                checkedAt: nil
-            )
-            itemsByList[listId, default: []].append(item)
-            saveLocalSnapshot()
-            persistOpenItemsForBackground()
-            await refreshDeals(for: [item], notifyNewDeals: false)
-            return true
-        }
+    func add(_ draft: ItemDraft, to listId: UUID, undoable: Bool = true) async -> Bool {
+        await add([draft], to: listId, undoable: undoable) == 1
     }
 
-    /// Adds a GSA offer directly onto the chosen list (or the first list if none given).
+    /// Returns how many entries arrived on the list.
     @discardableResult
-    func addOffer(_ offer: GSAOffer, to listId: UUID? = nil) async -> Bool {
-        var targetId = listId ?? lists.first?.id
-        if targetId == nil {
-            try? await createList(name: "Einkaufsliste", color: "green", icon: "cart")
-            targetId = lists.first?.id
-        }
-        guard let targetId else { return false }
-        let label = [offer.brand, offer.title]
-            .compactMap { $0?.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .reduce(into: [String]()) { acc, part in
-                if acc.isEmpty || !part.localizedCaseInsensitiveContains(acc[0]) {
-                    acc.append(part)
-                }
+    func add(_ drafts: [ItemDraft], to listId: UUID, undoable: Bool = true) async -> Int {
+        var created: [ListItem] = [], changed: [(before: ListItem, after: ListItem)] = []
+        var position = (items(for: listId).map(\.position).max() ?? -1) + 1
+        let now = Date()
+
+        for draft in drafts {
+            var draft = draft
+            draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !draft.name.isEmpty else { continue }
+            KitchenStore.shared.remember(draft)
+
+            func same(_ item: ListItem) -> Bool {
+                item.name.localizedCaseInsensitiveCompare(draft.name) == .orderedSame && item.productKey == draft.productKey
             }
-            .joined(separator: " ")
-        return await addItem(
-            to: targetId,
-            name: label.isEmpty ? offer.title : label,
-            quantity: nil,
-            unit: offer.quantity,
-            priceCents: offer.bestPriceCents
-        )
+            func grown(_ item: ListItem) -> ListItem? {
+                guard let sum = Units.sum((item.quantity, item.unit), (draft.quantity, draft.unit)) else { return nil }
+                var item = item
+                (item.quantity, item.unit) = sum
+                item.updatedAt = now
+                return item
+            }
+            if let index = created.firstIndex(where: same), let bigger = grown(created[index]) {
+                created[index] = bigger
+            } else if let index = changed.firstIndex(where: { same($0.after) }), let bigger = grown(changed[index].after) {
+                changed[index].after = bigger
+            } else if let open = openItems(for: listId).first(where: same), let bigger = grown(open) {
+                // Typing a name again without an amount means "still needed", not "one more".
+                if draft.quantity != nil { changed.append((open, bigger)) } else { changed.append((open, open)) }
+            } else {
+                created.append(ListItem(
+                    id: UUID(), listId: listId, name: draft.name, quantity: draft.quantity, unit: draft.unit,
+                    priceCents: draft.priceCents, isChecked: false, position: position,
+                    createdBy: supabaseSession?.user.id ?? Self.localUserId, createdAt: now, updatedAt: now, checkedAt: nil,
+                    category: draft.category, store: draft.store, productKey: draft.productKey
+                ))
+                position += 1
+            }
+        }
+
+        let growing = changed.filter { $0.before != $0.after }
+        guard await insert(created) else { return 0 }
+        for change in growing { await save(change.after) }
+
+        let count = created.count + changed.count
+        if undoable, count > 0 {
+            let first = created.first?.name ?? changed[0].after.name
+            let message: String
+            if count > 1 { message = "\(count) Artikel hinzugefügt" }
+            else if created.isEmpty && growing.isEmpty { message = "\(first) steht schon auf der Liste" }
+            else { message = created.isEmpty ? "\(first): Menge erhöht" : "\(first) hinzugefügt" }
+            offerUndo(message, canRevert: !created.isEmpty || !growing.isEmpty) { [weak self] in
+                await self?.remove(created)
+                for change in growing { await self?.save(change.before) }
+            }
+        }
+        Task { await refreshDeals(for: created + growing.map(\.after), notifyNewDeals: false) }
+        return count
     }
 
     func toggleChecked(_ item: ListItem) async {
-        if supabaseSession != nil {
-            let update: [String: AnyJSON] = [
-                "is_checked": .bool(!item.isChecked),
-                "checked_at": item.isChecked ? .null : .string(ISO8601DateFormatter().string(from: Date())),
-            ]
-            do {
-                try await supabase
-                    .from("list_items")
-                    .update(update)
-                    .eq("id", value: item.id)
-                    .execute()
-                await loadItems(for: item.listId, triggerDealRefresh: false)
-            } catch {
-                errorMessage = error.localizedDescription
+        var changed = item
+        changed.isChecked.toggle()
+        changed.checkedAt = changed.isChecked ? Date() : nil
+        changed.updatedAt = Date()
+        if changed.isChecked {
+            KitchenStore.shared.recordPurchase(of: item, savedCents: savings(of: item))
+            offerUndo("\(item.name) erledigt") { [weak self] in
+                KitchenStore.shared.forgetPurchase(of: item.id)
+                await self?.save(item)
             }
-        } else if var arr = itemsByList[item.listId], let idx = arr.firstIndex(where: { $0.id == item.id }) {
-            arr[idx].isChecked.toggle()
-            arr[idx].checkedAt = arr[idx].isChecked ? Date() : nil
-            arr[idx].updatedAt = Date()
-            itemsByList[item.listId] = arr
-            saveLocalSnapshot()
-            persistOpenItemsForBackground()
+        } else {
+            KitchenStore.shared.forgetPurchase(of: item.id)
         }
+        await save(changed)
+        if !changed.isChecked { await refreshDeals(for: [changed], notifyNewDeals: false) }
     }
 
-    func updateItem(
-        _ item: ListItem,
-        name: String,
-        quantity: Double?,
-        unit: String?,
-        priceCents: Int?
-    ) async throws {
-        if supabaseSession != nil {
-            let update: [String: AnyJSON] = [
-                "name": .string(name),
-                "quantity": quantity.map { .double($0) } ?? .null,
-                "unit": unit.map { .string($0) } ?? .null,
-                "price_cents": priceCents.map { .integer($0) } ?? .null,
-            ]
-            try await supabase
-                .from("list_items")
-                .update(update)
-                .eq("id", value: item.id)
-                .execute()
-            await loadItems(for: item.listId, triggerDealRefresh: true)
-        } else if var arr = itemsByList[item.listId], let idx = arr.firstIndex(where: { $0.id == item.id }) {
-            arr[idx].name = name
-            arr[idx].quantity = quantity
-            arr[idx].unit = unit
-            arr[idx].priceCents = priceCents
-            arr[idx].updatedAt = Date()
-            itemsByList[item.listId] = arr
-            saveLocalSnapshot()
-            persistOpenItemsForBackground()
-            await refreshDeals(for: [arr[idx]], notifyNewDeals: false)
-        }
+    /// Stores an edited item.
+    func update(_ item: ListItem) async {
+        var changed = item
+        changed.updatedAt = Date()
+        matchesByItemId.removeValue(forKey: item.id)
+        await save(changed)
+        await refreshDeals(for: [changed], notifyNewDeals: false)
     }
 
     func deleteItem(_ item: ListItem) async {
-        if supabaseSession != nil {
-            do {
-                try await supabase.from("list_items").delete().eq("id", value: item.id).execute()
-                matchesByItemId.removeValue(forKey: item.id)
-                await loadItems(for: item.listId, triggerDealRefresh: false)
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        } else if var arr = itemsByList[item.listId] {
-            arr.removeAll { $0.id == item.id }
-            itemsByList[item.listId] = arr
-            matchesByItemId.removeValue(forKey: item.id)
-            saveLocalSnapshot()
-            persistOpenItemsForBackground()
+        await remove([item])
+        offerUndo("\(item.name) gelöscht") { [weak self] in
+            _ = await self?.insert([item])
+            await self?.refreshDeals(for: [item], notifyNewDeals: false)
         }
     }
 
     func clearCheckedItems(in listId: UUID) async {
         let checked = checkedItems(for: listId)
         guard !checked.isEmpty else { return }
-        for item in checked {
-            await deleteItem(item)
+        await remove(checked)
+        offerUndo("\(checked.count) erledigte Artikel entfernt") { [weak self] in _ = await self?.insert(checked) }
+    }
+
+    // MARK: - Undo
+
+    func offerUndo(_ message: String, canRevert: Bool = true, revert: @escaping @MainActor () async -> Void = {}) {
+        let action = UndoAction(message: message, canRevert: canRevert, revert: revert)
+        undo = action
+        undoTimer?.cancel()
+        undoTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(UndoAction.seconds))
+            guard !Task.isCancelled, self?.undo?.id == action.id else { return }
+            self?.undo = nil
         }
     }
 
-    // MARK: - Live GSA Deal Matching
+    func performUndo() async {
+        guard let action = undo else { return }
+        undo = nil
+        undoTimer?.cancel()
+        await action.revert()
+    }
 
-    func refreshAllDeals(notifyNewDeals: Bool) async {
+    func dismissUndo() {
+        undoTimer?.cancel()
+        undo = nil
+    }
+
+    // MARK: - Storage of single items (shown at once, then written; reloaded if writing fails)
+
+    private func insert(_ new: [ListItem]) async -> Bool {
+        guard !new.isEmpty else { return true }
+        for item in new { itemsByList[item.listId, default: []].append(item) }
+        for listId in Set(new.map(\.listId)) { itemsByList[listId]?.sort { ($0.position, $0.createdAt) < ($1.position, $1.createdAt) } }
+        return await write(listIds: Set(new.map(\.listId))) { session in
+            let rows = new.map { item in
+                NewListItem(id: item.id, listId: item.listId, name: item.name, createdBy: session.user.id, quantity: item.quantity,
+                            unit: item.unit, priceCents: item.priceCents, position: item.position, isChecked: item.isChecked,
+                            checkedAt: item.checkedAt, category: item.category, store: item.store, productKey: item.productKey)
+            }
+            // One by one: PostgREST wants the same columns in every row of a batch, but empty ones are left out.
+            for row in rows { try await supabase.from("list_items").insert(row).execute() }
+        }
+    }
+
+    @discardableResult
+    private func save(_ item: ListItem) async -> Bool {
+        let before = itemsByList[item.listId]?.first { $0.id == item.id }
+        if let index = itemsByList[item.listId]?.firstIndex(where: { $0.id == item.id }) { itemsByList[item.listId]?[index] = item }
+        return await write(listIds: [item.listId]) { _ in
+            let stamp = ISO8601DateFormatter()
+            var values: [String: AnyJSON] = [
+                "name": .string(item.name),
+                "quantity": item.quantity.map { .double($0) } ?? .null,
+                "unit": item.unit.map { .string($0) } ?? .null,
+                "price_cents": item.priceCents.map { .integer($0) } ?? .null,
+                "is_checked": .bool(item.isChecked),
+                "checked_at": item.checkedAt.map { .string(stamp.string(from: $0)) } ?? .null,
+                "updated_at": .string(stamp.string(from: item.updatedAt)),
+            ]
+            // Only sent when changed, so lists keep working on a database without migration 0005.
+            if before?.category != item.category { values["category"] = item.category.map { .string($0) } ?? .null }
+            if before?.store != item.store { values["store"] = item.store.map { .string($0) } ?? .null }
+            if before?.productKey != item.productKey { values["product_key"] = item.productKey.map { .string($0) } ?? .null }
+            try await supabase.from("list_items").update(values).eq("id", value: item.id).execute()
+        }
+    }
+
+    @discardableResult
+    private func remove(_ old: [ListItem]) async -> Bool {
+        guard !old.isEmpty else { return true }
+        let ids = Set(old.map(\.id))
+        for listId in Set(old.map(\.listId)) { itemsByList[listId]?.removeAll { ids.contains($0.id) } }
+        return await write(listIds: Set(old.map(\.listId))) { _ in
+            try await supabase.from("list_items").delete().in("id", values: Array(ids)).execute()
+        }
+    }
+
+    private func write(listIds: Set<UUID>, _ cloud: (Session) async throws -> Void) async -> Bool {
+        defer {
+            persistOpenItemsForBackground()
+            StoreReminders.shared.reschedule()
+        }
+        guard let session = supabaseSession else {
+            saveLocalSnapshot()
+            return true
+        }
+        do {
+            try await cloud(session)
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            for listId in listIds { await loadItems(for: listId, triggerDealRefresh: false) }
+            return false
+        }
+    }
+
+    // MARK: - Sharing
+
+    /// Creates a code others can join the list with. It works for seven days.
+    func createInvite(for list: ShoppingList) async throws -> String {
+        try await supabase.rpc("create_list_invite", params: ["p_list_id": list.id.uuidString]).execute().value
+    }
+
+    func people(on list: ShoppingList) async throws -> [ListPerson] {
+        try await supabase.rpc("list_people", params: ["p_list_id": list.id.uuidString]).execute().value
+    }
+
+    func joinList(code: String) async throws {
+        let id: UUID = try await supabase.rpc("join_list", params: ["p_code": code.uppercased()]).execute().value
+        await loadLists()
+        if let list = lists.first(where: { $0.id == id }) {
+            selectList(list)
+            offerUndo("Du bist jetzt bei „\(list.name)“ dabei") { [weak self] in await self?.leave(list) }
+        }
+    }
+
+    func removePerson(_ person: ListPerson, from list: ShoppingList) async throws {
+        try await supabase.from("list_members").delete().eq("list_id", value: list.id).eq("user_id", value: person.userId).execute()
+    }
+
+    func leave(_ list: ShoppingList) async {
+        do {
+            try await supabase.rpc("leave_list", params: ["p_list_id": list.id.uuidString]).execute()
+            await loadLists()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Lists that were made on this iPhone before signing in and are not in the cloud yet.
+    var waitingLocalLists: [ShoppingList] {
+        guard supabaseSession != nil, let snapshot = readLocalSnapshot() else { return [] }
+        let done = Set(UserDefaults.standard.stringArray(forKey: Self.uploadedKey) ?? [])
+        return snapshot.lists.filter { !done.contains($0.id.uuidString) }
+    }
+
+    func skipLocalLists() {
+        markUploaded(waitingLocalLists)
+    }
+
+    func uploadLocalLists() async {
+        guard let session = supabaseSession, let snapshot = readLocalSnapshot() else { return }
+        for list in waitingLocalLists {
+            do {
+                let created = NewShoppingList(ownerId: session.user.id, name: list.name, color: list.color, icon: list.icon)
+                try await supabase.from("shopping_lists").insert(created).execute()
+                markUploaded([list])  // the list exists now; a failing item must not create it a second time
+                let copies = (snapshot.itemsByList[list.id.uuidString] ?? []).map { item in
+                    ListItem(id: UUID(), listId: created.id, name: item.name, quantity: item.quantity, unit: item.unit,
+                             priceCents: item.priceCents, isChecked: item.isChecked, position: item.position, createdBy: session.user.id,
+                             createdAt: item.createdAt, updatedAt: item.updatedAt, checkedAt: item.checkedAt,
+                             category: item.category, store: item.store, productKey: item.productKey)
+                }
+                guard await insert(copies) else { break }
+            } catch {
+                errorMessage = error.localizedDescription
+                break
+            }
+        }
+        await loadLists()
+        await refreshAllDeals(notifyNewDeals: false)
+    }
+
+    private static let uploadedKey = "pw.uploaded_local_lists"
+
+    private func markUploaded(_ done: [ShoppingList]) {
+        let known = UserDefaults.standard.stringArray(forKey: Self.uploadedKey) ?? []
+        UserDefaults.standard.set(Array(Set(known + done.map(\.id.uuidString))), forKey: Self.uploadedKey)
+        objectWillChange.send()
+    }
+
+    // MARK: - Live GSA prices
+
+    func refreshAllDeals(notifyNewDeals: Bool, fresh: Bool = false) async {
         let open = allOpenItems
-        guard !open.isEmpty else {
-            matchesByItemId = [:]
-            return
-        }
-        await refreshDeals(for: open, notifyNewDeals: notifyNewDeals)
+        let ids = Set(open.map(\.id))
+        matchesByItemId = matchesByItemId.filter { ids.contains($0.key) }
+        await refreshDeals(for: open, notifyNewDeals: notifyNewDeals, fresh: fresh)
     }
 
-    func refreshDeals(for items: [ListItem], notifyNewDeals: Bool) async {
+    func refreshDeals(for items: [ListItem], notifyNewDeals: Bool, fresh: Bool = false) async {
         let open = items.filter { !$0.isChecked }
         guard !open.isEmpty else { return }
 
-        isRefreshingDeals = true
-        defer { isRefreshingDeals = false }
+        runningRefreshes += 1
+        defer { runningRefreshes -= 1 }
 
         let settings = GSASettingsStore.shared
         do {
-            let response = try await GSAClient.shared.matchShoppingItems(
-                open,
-                zip: settings.normalizedZip,
-                radiusKm: settings.radiusKm,
-                chains: settings.preferredChains
-            )
-            for match in response.matches {
-                if let uuid = UUID(uuidString: match.itemId) {
-                    matchesByItemId[uuid] = match
-                }
+            let matches = try await GSAClient.shared.match(open, region: settings.region, fresh: fresh) { [weak self] id, match in
+                // The item may have been changed or removed while its price was looked up.
+                guard let self, let asked = open.first(where: { $0.id == id }),
+                      let now = self.itemsByList[asked.listId]?.first(where: { $0.id == id }),
+                      now.name == asked.name, now.store == asked.store, now.productKey == asked.productKey else { return }
+                self.matchesByItemId[id] = match
             }
             lastDealCheckAt = Date()
+            dealsUnavailable = false
+            try? JSONEncoder().encode(Array(matchesByItemId.values)).write(to: Self.matchesURL, options: .atomic)
 
             if notifyNewDeals && settings.alertsEnabled {
                 _ = await DealNotificationManager.shared.evaluateAndNotify(
                     items: open,
-                    matches: response.matches,
+                    matches: matches,
                     minDiscountPercent: settings.alertMinDiscount
                 )
             }
         } catch {
-            // Matching is best-effort; don't interrupt list editing if offline.
+            // Prices are an extra; the list keeps working offline.
+            if !(error is CancellationError) { dealsUnavailable = true }
         }
+    }
+
+    /// Last known prices, shown at once on the next start while new ones load.
+    private static let matchesURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("pricewatch_prices.json")
+
+    private func loadLastMatches() {
+        guard let data = try? Data(contentsOf: Self.matchesURL), let known = try? JSONDecoder().decode([ItemMatch].self, from: data) else { return }
+        let today = sqlDateToday()
+        matchesByItemId = Dictionary(known.filter { ($0.validTo ?? today) >= today }.map { ($0.itemId, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     // MARK: - Realtime (Supabase Lists)
@@ -541,9 +788,12 @@ final class ShoppingListRepository: ObservableObject {
         return dir.appendingPathComponent("local_shopping_store.json")
     }
 
+    private func readLocalSnapshot() -> LocalShoppingSnapshot? {
+        (try? Data(contentsOf: localStoreURL)).flatMap { try? JSONDecoder().decode(LocalShoppingSnapshot.self, from: $0) }
+    }
+
     private func loadLocalSnapshot() {
-        if let data = try? Data(contentsOf: localStoreURL),
-           let snap = try? JSONDecoder().decode(LocalShoppingSnapshot.self, from: data) {
+        if let snap = readLocalSnapshot() {
             lists = snap.lists
             itemsByList = Dictionary(uniqueKeysWithValues: snap.itemsByList.compactMap { key, val in
                 UUID(uuidString: key).map { ($0, val) }
@@ -557,34 +807,22 @@ final class ShoppingListRepository: ObservableObject {
         let starterList = ShoppingList(
             id: UUID(),
             ownerId: Self.localUserId,
-            name: "Wocheneinkauf",
+            name: Self.defaultListName,
             color: "green",
             icon: "cart",
             createdAt: now,
             updatedAt: now
         )
-        let starterNames: [(String, Double?, String?, Int?)] = [
-            ("Paulaner Spezi", 1, "Kasten", 1499),
-            ("Butter", 250, "g", 249),
-            ("Nutella", 450, "g", 399),
-            ("Vollmilch 3,5%", 2, "Liter", 129),
-            ("Bio Bananen", 1, "kg", 199),
+        let starters = [
+            ItemDraft(name: "Paulaner Spezi", quantity: 1, unit: "Kasten"),
+            ItemDraft(name: "Butter", quantity: 250, unit: "g"),
+            ItemDraft(name: "Nutella"),
+            ItemDraft(name: "Vollmilch 3,5%", quantity: 2, unit: "l"),
+            ItemDraft(name: "Bananen", quantity: 1, unit: "kg"),
         ]
-        let starterItems = starterNames.enumerated().map { idx, tuple in
-            ListItem(
-                id: UUID(),
-                listId: starterList.id,
-                name: tuple.0,
-                quantity: tuple.1,
-                unit: tuple.2,
-                priceCents: tuple.3,
-                isChecked: false,
-                position: idx,
-                createdBy: Self.localUserId,
-                createdAt: now,
-                updatedAt: now,
-                checkedAt: nil
-            )
+        let starterItems = starters.enumerated().map { index, draft in
+            ListItem(id: UUID(), listId: starterList.id, name: draft.name, quantity: draft.quantity, unit: draft.unit, priceCents: nil,
+                     isChecked: false, position: index, createdBy: Self.localUserId, createdAt: now, updatedAt: now, checkedAt: nil)
         }
         lists = [starterList]
         itemsByList = [starterList.id: starterItems]
