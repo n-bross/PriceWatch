@@ -2,7 +2,8 @@
 //  ListsView.swift
 //  PriceWatch
 //
-//  All shopping lists as colour tiles, with what offers have saved so far.
+//  Opens straight into the main list. One step back are all lists as colour tiles,
+//  with what offers have saved so far.
 //
 
 import SwiftUI
@@ -11,7 +12,8 @@ struct ListsView: View {
     @ObservedObject var repo = ShoppingListRepository.shared
     @ObservedObject var kitchen = KitchenStore.shared
 
-    @State private var path: [ShoppingList] = []
+    /// The user went back from the open list to the overview.
+    @State private var showsAll = false
     @State private var isAddingList = false
     @State private var isJoining = false
     @State private var isShowingSettings = false
@@ -19,8 +21,22 @@ struct ListsView: View {
     @State private var sharing: ShoppingList?
     @State private var deleting: ShoppingList?
 
+    /// The open list follows the active one, also when signing in swaps all lists.
+    private var path: Binding<[UUID]> {
+        Binding(get: { showsAll ? [] : repo.activeList.map { [$0.id] } ?? [] }, set: { showsAll = $0.isEmpty })
+    }
+
+    private func open(_ list: ShoppingList) {
+        repo.selectList(list)
+        showsAll = false
+    }
+
+    private func create(name: String, color: String, icon: String) async throws {
+        if let list = try await repo.createList(name: name, color: color, icon: icon) { open(list) }
+    }
+
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: path) {
             ScrollView {
                 VStack(spacing: 14) {
                     ScreenHeader(title: "Listen", subtitle: subtitle) {
@@ -44,7 +60,7 @@ struct ListsView: View {
                         .card()
                     }
                     ForEach(repo.lists) { list in
-                        Button { path.append(list) } label: { ListTile(list: list) }
+                        Button { open(list) } label: { ListTile(list: list) }
                             .buttonStyle(.tile)
                             .contextMenu { menu(for: list) }
                     }
@@ -56,13 +72,19 @@ struct ListsView: View {
             .background(Color.pwCanvas)
             .undoable()
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: ShoppingList.self) { ListDetailView(listId: $0.id) }
+            .navigationTitle("Listen")
+            .navigationDestination(for: UUID.self) { ListDetailView(listId: $0).id($0) }
             .refreshable {
                 await repo.loadLists()
                 await repo.refreshAllDeals(notifyNewDeals: true, fresh: true)
             }
+            .task(id: repo.lists.isEmpty && !repo.isLoadingLists) {
+                // Lists from before signing in come first: they may hold the main list already.
+                if !showsAll && repo.lists.isEmpty && !repo.isLoadingLists && repo.waitingLocalLists.isEmpty { await repo.ensurePrimaryList() }
+            }
+            .onChange(of: repo.waitingLocalLists.isEmpty) { _, isEmpty in if !isEmpty { showsAll = true } }
             .sheet(isPresented: $isAddingList) {
-                ListFormSheet { try await repo.createList(name: $0, color: $1, icon: $2) }
+                ListFormSheet(onSave: create)
             }
             .sheet(item: $editing) { list in
                 ListFormSheet(existing: list) { try await repo.updateList(list, name: $0, color: $1, icon: $2) }

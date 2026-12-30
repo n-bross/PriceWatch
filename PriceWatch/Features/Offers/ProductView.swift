@@ -105,7 +105,7 @@ struct ProductView: View {
                 ForEach(repo.lists) { list in Button(list.name, systemImage: list.icon) { Task { await repo.add(draft, to: list.id) } } }
             } label: { Text("Auf die Liste").font(.pw(17, .semibold)).foregroundStyle(Color.pwOnAccent).frame(maxWidth: .infinity, minHeight: 52).background(.tint, in: Capsule()) }
         } else {
-            Button("Auf die Liste") { Task { if let id = await repo.defaultListId() { await repo.add(draft, to: id) } } }.buttonStyle(.main)
+            Button("Auf die Liste") { Task { if let id = await repo.ensurePrimaryList()?.id { await repo.add(draft, to: id) } } }.buttonStyle(.main)
         }
     }
 

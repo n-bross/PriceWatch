@@ -19,7 +19,7 @@
 
 ### ✨ Funktionen
 
-- **Listen:** mehrere Listen, Favoriten, zuletzt benutzte und erledigte Artikel, Filter nach Markt, Art und Angebot, Gesamtpreis und Ersparnis. Hinzufügen, Abhaken und Löschen lassen sich ein paar Sekunden lang rückgängig machen.
+- **Listen:** öffnet direkt die Hauptliste („Wocheneinkauf“ oder die zuletzt gewählte), einen Schritt zurück liegen alle Listen. Dazu Favoriten, zuletzt benutzte und erledigte Artikel, Filter nach Markt, Art und Angebot, Gesamtpreis und Ersparnis. Hinzufügen, Abhaken und Löschen lassen sich ein paar Sekunden lang rückgängig machen.
 - **Teilen:** Einladung per Code oder Link, Abgleich in Echtzeit über Supabase.
 - **Rezepte:** Import von Webseiten (schema.org) oder aus Text, Zeiten, Bewertung, Notizen, Kochansicht, Zutaten beliebig oft auf die Liste.
 - **Wochenplan:** Gerichte pro Tag, Zutaten der Woche auf die Liste.

@@ -16,6 +16,8 @@ struct ShoppingList: Identifiable, Codable, Hashable {
 }
 
 struct NewShoppingList: Encodable {
+    /// Set here because the new row may not be read back while inserting: its owner becomes a member only afterwards.
+    var id = UUID()
     let ownerId: UUID
     let name: String
     let color: String

@@ -34,7 +34,6 @@ struct ListDetailView: View {
     @State private var isSharing = false
     @State private var isReminding = false
     @FocusState private var isTyping: Bool
-    @Environment(\.dismiss) private var dismiss
 
     private var list: ShoppingList? { repo.lists.first { $0.id == listId } }
     private var open: [ListItem] { repo.openItems(for: listId) }
@@ -106,7 +105,6 @@ struct ListDetailView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(Color.pwCanvas)
         .safeAreaInset(edge: .bottom, spacing: 0) { addArea }
-        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -120,12 +118,10 @@ struct ListDetailView: View {
             await repo.refreshDeals(for: open, notifyNewDeals: false, fresh: true)
         }
         .task {
-            UserDefaults.standard.set(listId.uuidString, forKey: "pw.last_list")
             repo.observeItems(for: listId)
             await repo.loadItems(for: listId, triggerDealRefresh: true)
         }
         .onDisappear { repo.stopObservingItems(for: listId) }
-        .onChange(of: list == nil) { _, isGone in if isGone { dismiss() } }
         .sheet(item: $opened) { ItemDetailSheet(item: $0) }
         .sheet(isPresented: $isPicking) { QuickItemsSheet(listId: listId) }
         .sheet(isPresented: $isScanning) { ScanSheet(listId: listId) }

@@ -59,17 +59,22 @@ final class ShoppingListRepository: ObservableObject {
     static let shared = ShoppingListRepository()
 
     @Published private(set) var lists: [ShoppingList] = []
+    @Published private(set) var activeListId: UUID?
     @Published private(set) var itemsByList: [UUID: [ListItem]] = [:]
     @Published private(set) var matchesByItemId: [UUID: ItemMatch] = [:]
     @Published private(set) var storageMode: ListStorageMode = .local
     @Published private var runningRefreshes = 0
     var isRefreshingDeals: Bool { runningRefreshes > 0 }
+    @Published private(set) var isLoadingLists = false
+    @Published private(set) var isEnsuringPrimaryList = false
     @Published private(set) var lastDealCheckAt: Date?
     @Published var errorMessage: String?
     /// The last change, as long as it can be taken back.
     @Published private(set) var undo: UndoAction?
     /// GSA could not be reached at the last check.
     @Published private(set) var dealsUnavailable = false
+
+    nonisolated static let defaultListName = "Wocheneinkauf"
 
     private var undoTimer: Task<Void, Never>?
     private var supabaseSession: Session?
@@ -80,8 +85,12 @@ final class ShoppingListRepository: ObservableObject {
 
     private static let localUserId = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private static let openItemsCacheKey = "pw.cached_open_items_v1"
+    private static let activeListIdKey = "pw.active_list_id_v1"
 
     private init() {
+        activeListId = UserDefaults.standard
+            .string(forKey: Self.activeListIdKey)
+            .flatMap(UUID.init(uuidString:))
         loadLocalSnapshot()
         loadLastMatches()
     }
@@ -108,7 +117,12 @@ final class ShoppingListRepository: ObservableObject {
 
         if let session {
             storageMode = .supabase(email: session.user.email)
+            isLoadingLists = true
             await loadLists()
+            if lists.isEmpty && errorMessage == nil && waitingLocalLists.isEmpty {
+                _ = await ensurePrimaryList()
+            }
+            isLoadingLists = false
             startListsRealtime()
         } else {
             storageMode = .local
@@ -119,6 +133,59 @@ final class ShoppingListRepository: ObservableObject {
     }
 
     var isSignedIn: Bool { supabaseSession != nil }
+
+    // MARK: - Active List Selection
+
+    /// Resolves the list to open directly in the Listen tab:
+    /// 1. Previously selected list (if it still exists)
+    /// 2. "Wocheneinkauf" (case-insensitive)
+    /// 3. First available list
+    nonisolated static func resolvePrimaryList(in lists: [ShoppingList], preferredId: UUID?) -> ShoppingList? {
+        if let preferredId, let match = lists.first(where: { $0.id == preferredId }) {
+            return match
+        }
+        if let weekly = lists.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(defaultListName) == .orderedSame
+        }) {
+            return weekly
+        }
+        return lists.first
+    }
+
+    var activeList: ShoppingList? {
+        Self.resolvePrimaryList(in: lists, preferredId: activeListId)
+    }
+
+    func selectList(_ list: ShoppingList) {
+        selectList(id: list.id)
+    }
+
+    func selectList(id: UUID) {
+        activeListId = id
+        UserDefaults.standard.set(id.uuidString, forKey: Self.activeListIdKey)
+    }
+
+    /// Returns the active list or auto-creates "Wocheneinkauf" if no list exists yet.
+    @discardableResult
+    func ensurePrimaryList() async -> ShoppingList? {
+        if let existing = activeList {
+            return existing
+        }
+        guard !isEnsuringPrimaryList else { return activeList }
+        isEnsuringPrimaryList = true
+        defer { isEnsuringPrimaryList = false }
+
+        do {
+            let created = try await createList(name: Self.defaultListName, color: "green", icon: "cart")
+            return created ?? activeList
+        } catch {
+            if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
+            return activeList
+        }
+    }
 
     // MARK: - Computed Metrics
 
@@ -185,6 +252,8 @@ final class ShoppingListRepository: ObservableObject {
             loadLocalSnapshot()
             return
         }
+        isLoadingLists = true
+        defer { isLoadingLists = false }
         do {
             let fetched: [ShoppingList] = try await supabase
                 .from("shopping_lists")
@@ -204,16 +273,17 @@ final class ShoppingListRepository: ObservableObject {
         }
     }
 
-    func createList(name: String, color: String, icon: String) async throws {
+    @discardableResult
+    func createList(name: String, color: String, icon: String) async throws -> ShoppingList? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
 
         if let session = supabaseSession {
-            try await supabase
-                .from("shopping_lists")
-                .insert(NewShoppingList(ownerId: session.user.id, name: trimmed, color: color, icon: icon))
-                .execute()
+            let new = NewShoppingList(ownerId: session.user.id, name: trimmed, color: color, icon: icon)
+            try await supabase.from("shopping_lists").insert(new).execute()
+            selectList(id: new.id)
             await loadLists()
+            return lists.first { $0.id == new.id }
         } else {
             let now = Date()
             let list = ShoppingList(
@@ -227,7 +297,9 @@ final class ShoppingListRepository: ObservableObject {
             )
             lists.append(list)
             itemsByList[list.id] = []
+            selectList(list)
             saveLocalSnapshot()
+            return list
         }
     }
 
@@ -429,14 +501,6 @@ final class ShoppingListRepository: ObservableObject {
         return count
     }
 
-    /// The list for things added outside of a list, created if there is none yet.
-    func defaultListId() async -> UUID? {
-        if let last = UserDefaults.standard.string(forKey: "pw.last_list").flatMap(UUID.init(uuidString:)),
-           lists.contains(where: { $0.id == last }) { return last }
-        if lists.isEmpty { try? await createList(name: "Einkaufsliste", color: "green", icon: "cart") }
-        return lists.first?.id
-    }
-
     func toggleChecked(_ item: ListItem) async {
         var changed = item
         changed.isChecked.toggle()
@@ -587,7 +651,10 @@ final class ShoppingListRepository: ObservableObject {
     func joinList(code: String) async throws {
         let id: UUID = try await supabase.rpc("join_list", params: ["p_code": code.uppercased()]).execute().value
         await loadLists()
-        if let list = lists.first(where: { $0.id == id }) { offerUndo("Du bist jetzt bei „\(list.name)“ dabei") { [weak self] in await self?.leave(list) } }
+        if let list = lists.first(where: { $0.id == id }) {
+            selectList(list)
+            offerUndo("Du bist jetzt bei „\(list.name)“ dabei") { [weak self] in await self?.leave(list) }
+        }
     }
 
     func removePerson(_ person: ListPerson, from list: ShoppingList) async throws {
@@ -618,10 +685,8 @@ final class ShoppingListRepository: ObservableObject {
         guard let session = supabaseSession, let snapshot = readLocalSnapshot() else { return }
         for list in waitingLocalLists {
             do {
-                let created: ShoppingList = try await supabase.from("shopping_lists")
-                    .insert(NewShoppingList(ownerId: session.user.id, name: list.name, color: list.color, icon: list.icon))
-                    .select().single().execute().value
-                lists.append(created)
+                let created = NewShoppingList(ownerId: session.user.id, name: list.name, color: list.color, icon: list.icon)
+                try await supabase.from("shopping_lists").insert(created).execute()
                 markUploaded([list])  // the list exists now; a failing item must not create it a second time
                 let copies = (snapshot.itemsByList[list.id.uuidString] ?? []).map { item in
                     ListItem(id: UUID(), listId: created.id, name: item.name, quantity: item.quantity, unit: item.unit,
@@ -742,7 +807,7 @@ final class ShoppingListRepository: ObservableObject {
         let starterList = ShoppingList(
             id: UUID(),
             ownerId: Self.localUserId,
-            name: "Wocheneinkauf",
+            name: Self.defaultListName,
             color: "green",
             icon: "cart",
             createdAt: now,

@@ -131,7 +131,7 @@ struct ScanSheet: View {
     private func add() async {
         learn()
         var target = listId
-        if target == nil { target = await repo.defaultListId() }
+        if target == nil { target = await repo.ensurePrimaryList()?.id }
         guard let target else { return }
         if await repo.add(ItemDraft(name: name.trimmingCharacters(in: .whitespacesAndNewlines)), to: target) { reset() }
     }

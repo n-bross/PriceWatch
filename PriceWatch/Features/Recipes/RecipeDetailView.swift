@@ -262,7 +262,7 @@ struct IngredientsSheet: View {
                     dismiss()
                     Task {
                         var id = target
-                        if id == nil { id = await repo.defaultListId() }
+                        if id == nil { id = await repo.ensurePrimaryList()?.id }
                         if let id { await repo.add(chosen, to: id) }
                     }
                 }
@@ -271,7 +271,7 @@ struct IngredientsSheet: View {
                 .padding(16)
                 .background(.bar)
             }
-            .task { if !repo.lists.isEmpty { listId = await repo.defaultListId() } }
+            .task { if !repo.lists.isEmpty { listId = await repo.ensurePrimaryList()?.id } }
         }
     }
 }
