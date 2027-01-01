@@ -136,7 +136,14 @@ enum RecipeImporter {
     static func minutes(_ value: Any?) -> Int? {
         guard let text = value as? String,
               let found = text.wholeMatch(of: /P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:[\d.]+S)?)?/) else { return nil }
-        let total = (found.1.flatMap { Int($0) } ?? 0) * 1440 + (found.2.flatMap { Int($0) } ?? 0) * 60 + (found.3.flatMap { Int($0) } ?? 0)
+        // Each part is bounded before multiplying, so a huge number on a web page cannot overflow.
+        func part(_ digits: Substring?, _ factor: Int) -> Int? {
+            guard let digits else { return 0 }
+            guard let number = Int(digits), number < 100_000 else { return nil }
+            return number * factor
+        }
+        guard let days = part(found.1, 1440), let hours = part(found.2, 60), let mins = part(found.3, 1) else { return nil }
+        let total = days + hours + mins
         return total > 0 && total < 100_000 ? total : nil
     }
 
